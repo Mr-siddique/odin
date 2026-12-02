@@ -23,13 +23,14 @@ _Last updated: 2026-12-02_
 4. Developer, QA and Reviewer implementations, plus the fix loop with iteration counting.
 5. GitHub client methods for branches, pushes and PR creation. PR creation must call the gate (G2).
 6. Cost/usage tracking: agents should emit `TaskEvent(kind="agent.usage")` with model, tokens and cost.
-7. Dashboard UI (the API exists).
-8. GitHub App auth instead of a PAT.
+7. ~~Dashboard UI~~: **deferred** until the backend works end to end (see product decision 6).
+8. **GitHub App auth + `/odin` trigger** (ADR-0010). The App `super-coder-odin` exists and is configured; the code still uses a token.
 
 ## Gotchas learned
 
 - SQLite (tests) vs Postgres (prod): the active-task partial unique index is declared for both dialects in `models.py` and in migration `0001`. Keep both when editing.
 - `Task` uses SQLAlchemy `version_id_col`. Concurrent updates raise `StaleDataError`, which is intended. Workers must catch it and retry or skip.
+- Migration `0001` verified on real Postgres 17 (Docker) on 2026-12-02: upgrade, `alembic check` and the partial index all OK.
 - `uv run alembic …` reads `ODIN_DATABASE_URL`. Point it at a scratch SQLite file to test migrations without Docker.
 - Repeated questions are detected by a normalized hash of the question list (`Clarification.questions_hash`), not the comment body.
 - Migration `0001` was regenerated on 2026-12-02, before any deploy. From now on, add new migrations instead of editing `0001`.
@@ -41,6 +42,8 @@ _Last updated: 2026-12-02_
 3. An issue edit mid-run interrupts, re-validates, then resumes on the same branch with only the delta (ADR-0006).
 4. No timeout while waiting. Odin waits for a reply webhook (ADR-0008).
 5. A reply that doesn't answer gets a "still waiting" note. With no reply, reminders go out at 1d, 2d and 4d, max 3 (ADR-0008).
+6. **No dashboard UI for now.** Focus on the backend pipeline first. Keep the existing small `/api` endpoints (repository registration and task inspection, useful for debugging), but don't extend them for dashboard needs. Keep writing `TaskEvent`s, including `agent.usage` for cost, so the data exists when the dashboard is built.
+7. Triggers: the `agent` label **and** a `/odin` comment. Odin acts as GitHub App `super-coder-odin`, not a personal token (ADR-0010).
 
 ## Open questions
 
@@ -52,5 +55,7 @@ _Last updated: 2026-12-02_
 
 ## Session log
 
+- 2026-12-02: GitHub App `super-coder-odin` created and installed; private sandbox repo `Mr-siddique/odin-sandbox` (with `agent` label) created; local Postgres running via Docker.
+- 2026-12-02: Dashboard UI deferred until the backend works well.
 - 2026-12-02: Product decisions recorded as ADR-0006 to ADR-0009, with tests. The owner asked to keep initialization lean: no further feature code without being asked.
 - 2026-12-02: Repository initialized. Product renamed from "Angel" to "Odin" (spec updated). Scaffold, guardrails and decision records 0001–0005 added.

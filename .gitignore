@@ -25,3 +25,7 @@ wheels/
 
 # Agent task workspaces (cloned target repos)
 workspaces/
+
+# GitHub App private keys and other local secrets
+.secrets/
+*.pem

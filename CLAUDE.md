@@ -23,7 +23,7 @@ The product spec is [project.md](project.md). This file is the router; read only
 | Agent roles (dev / QA / reviewer) | [ADR-0004](docs/agents/decisions/0004-agent-protocols.md) | `src/odin/agents/protocols.py` | — |
 | GitHub API calls | guardrails G4 | `src/odin/github/` | fakes in `tests/conftest.py` |
 | DB schema | "Schema changes" below | `src/odin/db/models.py`, `migrations/` | — |
-| Dashboard API | spec §14 | `src/odin/api/tasks.py` | `tests/test_intake_and_context.py` |
+| Dashboard API (UI deferred, see memory.md) | spec §14 | `src/odin/api/tasks.py` | `tests/test_intake_and_context.py` |
 | Config / secrets | guardrails G6 | `src/odin/config.py`, `.env.example` | — |
 
 ## Commands
