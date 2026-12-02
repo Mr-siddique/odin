@@ -18,7 +18,7 @@ from odin.domain.commands import ODIN_COMMAND, has_odin_command
 from odin.domain.states import EXECUTION_STATES, TaskState
 from odin.domain.trust import can_start_task, is_trusted_commenter
 from odin.orchestrator.comments import is_odin_authored
-from odin.services.tasks import find_active_task, find_latest_task, record_event, transition
+from odin.services.tasks import find_active_task, find_latest_task, record_event, reset_retry_budget, transition
 
 log = structlog.get_logger()
 
@@ -335,6 +335,7 @@ async def handle_issue_comment_created(
         await transition(session, task, TaskState.VALIDATING_CONTEXT, "new reply on issue")
     elif task.state is TaskState.VALIDATING_CONTEXT:
         task.context_revision += 1  # invalidate any in-flight evaluation of older context
+        reset_retry_budget(task)  # new context: process it now, not after a backoff
     return task
 
 
@@ -357,6 +358,7 @@ async def handle_issue_edited(
     changed = sorted((payload.get("changes") or {}).keys())
     record_event(session, task, "intake.edited", {"sender": _sender(payload), "changed": changed})
     task.context_revision += 1
+    reset_retry_budget(task)  # new context: process it now (a transition below would also reset)
 
     if task.state is TaskState.WAITING_FOR_CONTEXT:
         await transition(session, task, TaskState.VALIDATING_CONTEXT, "issue description edited")

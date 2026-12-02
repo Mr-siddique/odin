@@ -15,6 +15,7 @@ These files explain *why* Odin is built the way it is. Read the relevant record 
 | [0009](0009-started-tasks-run-to-completion.md) | Closing the issue or removing the label does not stop a started task | Accepted |
 | [0010](0010-github-app-and-triggers.md) | GitHub App identity (`super-coder-odin`); triggered by the label or `/odin` | Accepted |
 | [0011](0011-github-error-classification.md) | GitHub errors classified (transient / retry_after); installation id is a cache | Accepted |
+| [0012](0012-worker-leases.md) | Worker: DB-as-queue with leases, classified failures, cooperative interruption | Accepted (core); loop pending |
 
 ## Template
 

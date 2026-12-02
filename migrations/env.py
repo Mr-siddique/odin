@@ -5,6 +5,7 @@ from alembic import context
 from sqlalchemy import pool
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
+from sqlalchemy.schema import SchemaItem
 
 from odin.config import get_settings
 from odin.db.models import Base
@@ -55,8 +56,16 @@ def run_migrations_offline() -> None:
         context.run_migrations()
 
 
+def _include_object(
+    obj: SchemaItem, name: str | None, type_: str, reflected: bool, compare_to: SchemaItem | None
+) -> bool:
+    """Compare only this dialect's variant of dialect-specific indexes (``info["dialect"]``)."""
+    dialect = getattr(obj, "info", {}).get("dialect") if type_ == "index" and not reflected else None
+    return dialect is None or dialect == context.get_bind().dialect.name
+
+
 def do_run_migrations(connection: Connection) -> None:
-    context.configure(connection=connection, target_metadata=target_metadata)
+    context.configure(connection=connection, target_metadata=target_metadata, include_object=_include_object)
 
     with context.begin_transaction():
         context.run_migrations()

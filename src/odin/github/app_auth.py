@@ -72,6 +72,13 @@ _GITHUB_HEADERS = {
 _FULL_NAME_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 
 
+class InvalidRepoName(ValueError):
+    """``find_repo_installation`` was given something other than a plain ``owner/repo``.
+
+    Permanent for the task (the worker BLOCKs it). Still a ValueError for existing callers.
+    """
+
+
 class GitHubAppAuthError(RuntimeError):
     """Configuration, key, token-exchange or installation-lookup failure.
 
@@ -241,7 +248,7 @@ class GitHubAppAuth:
     async def find_repo_installation(self, full_name: str) -> int:
         """Return the ID of the App installation covering ``owner/repo`` (App JWT auth).
 
-        Raises ValueError for anything but a plain ``owner/repo``, and GitHubAppAuthError
+        Raises InvalidRepoName (a ValueError) for anything but a plain ``owner/repo``, and GitHubAppAuthError
         (classified; 404 = the App is not installed on the repo) when the lookup fails.
         """
         if (
@@ -249,7 +256,7 @@ class GitHubAppAuth:
             or ".." in full_name
             or any(part == "." for part in full_name.split("/"))
         ):
-            raise ValueError("repository must be a plain 'owner/repo' name")
+            raise InvalidRepoName("repository must be a plain 'owner/repo' name")
         what = f"installation lookup for {full_name}"
         url = f"{self._api_url}/repos/{full_name}/installation"
         headers = {**_GITHUB_HEADERS, "Authorization": f"Bearer {self.app_jwt()}"}

@@ -94,6 +94,16 @@ class Task(Base):
     pr_number: Mapped[int | None] = mapped_column(Integer, default=None)
     pr_url: Mapped[str | None] = mapped_column(String(1024), default=None)
 
+    # Worker lease and retry bookkeeping (ADR-0012). The lease columns are written ONLY with Core
+    # UPDATEs (odin.worker.leases), never through the ORM, so renewing a lease never bumps
+    # ``version`` and never makes a concurrent webhook commit fail.
+    lease_owner: Mapped[str | None] = mapped_column(String(255), default=None)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    # Consecutive failed attempts of the current step; earliest next claim (backoff); last failure.
+    attempts: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"))
+    not_before: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    last_error: Mapped[str | None] = mapped_column(String(500), default=None)
+
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
@@ -106,6 +116,28 @@ class Task(Base):
     transitions: Mapped[list["TaskTransition"]] = relationship(
         back_populates="task", order_by="TaskTransition.id", lazy="selectin"
     )
+
+
+# Worker claim query (ADR-0012): active tasks only, in the claim order ``not_before NULLS FIRST, id``.
+# Postgres btree defaults to NULLS LAST, so it needs the explicit ordering to use the index for the
+# ORDER BY ... LIMIT 1. SQLite rejects NULLS FIRST in an index but already sorts NULLs first, so it
+# gets the plain column. Same name and predicate on both; each dialect creates only its own.
+# ``info["dialect"]`` lets migrations/env.py show autogenerate only the current dialect's index
+# (Alembic ignores ``ddl_if``).
+Index(
+    "ix_tasks_claim",
+    Task.not_before.asc().nulls_first(),
+    Task.id,
+    postgresql_where=text(_INACTIVE_SQL),
+    info={"dialect": "postgresql"},
+).ddl_if(dialect="postgresql")
+Index(
+    "ix_tasks_claim",
+    Task.not_before,
+    Task.id,
+    sqlite_where=text(_INACTIVE_SQL),
+    info={"dialect": "sqlite"},
+).ddl_if(dialect="sqlite")
 
 
 class TaskTransition(Base):

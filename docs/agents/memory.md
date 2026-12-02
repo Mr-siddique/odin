@@ -17,7 +17,7 @@ _Last updated: 2026-12-02_
 - GitHub App auth (ADR-0010): `github/app_auth.py` signs RS256 App JWTs and caches installation tokens per installation (refresh with <5 min left, one request per installation under concurrency). `GitHubClient(auth, installation_id)` sends the installation token and retries once on 401. `Repository.installation_id` (migration `0002`) is learned from each webhook's `installation.id`; `intake.record_installation` writes it once per delivery; `services/github_access.client_for` treats it as a cache (looks it up via `GET /repos/{o}/{r}/installation` when missing, re-resolves once on a 404 token exchange). `GitHubAppAuthError` carries `status_code`, `transient` and `retry_after` (rate-limit reset only used on rate-limit responses); waiters on a failed token exchange share the failure (generation counter). `GitHubClient` refuses any URL outside `api_url` (scheme/host/port, path boundary, no userinfo, no redirects), so the token never leaves GitHub. A 401 invalidates the cached token only if it is still the token that failed. Odin's own comments are detected by `performed_via_github_app.id == ODIN_GITHUB_APP_ID`, the bot login, or `CLARIFICATION_MARKER` (`orchestrator/comments.is_odin_authored`). `ODIN_GITHUB_TOKEN` is gone.
 
 **Not built yet** (rough order)
-1. **Worker / job runner** that picks up tasks in actionable states (`VALIDATING_CONTEXT`, `READY_TO_START`, `FIXING`, …) and runs the orchestrator steps. Intended design: DB-as-queue with `SELECT … FOR UPDATE SKIP LOCKED` (see ADR-0003).
+1. **Worker process loop** (chunk 3c; the core is built in `src/odin/worker/`, ADR-0012). The worker core picks up tasks in actionable states (`VALIDATING_CONTEXT`, `READY_TO_START`, `FIXING`, …) and runs the orchestrator steps. Intended design: DB-as-queue with `SELECT … FOR UPDATE SKIP LOCKED` (see ADR-0003).
    Built for it in chunk 3a: `services/github_access.client_for` and classified auth errors. The worker must map `transient` errors to backoff (honouring `retry_after`) and non-transient ones (e.g. 404 = App not installed) to `BLOCKED`.
    Worker design rules from the chunk 3a review:
    - A 401 from the token exchange or lookup (App JWT rejected: wrong issuer, revoked key, clock skew) and config errors (`status_code is None and not transient`) are **App-wide**: alert loudly and pause, don't BLOCK each task one by one.
@@ -44,6 +44,8 @@ _Last updated: 2026-12-02_
 - Repeated questions are detected by a normalized hash of the question list (`Clarification.questions_hash`), not the comment body.
 - Migration `0002` (`repositories.installation_id`) verified on SQLite and Postgres 17 on 2026-12-02: upgrade, `alembic check`, downgrade to `0001` and re-upgrade.
 - `issue.performed_via_github_app` in an `issues.edited` payload describes who *created* the issue, not who edited it. Only `sender` identifies the editor (regression test in `test_intake_and_context.py`).
+- Worker tests must not use the in-memory `StaticPool` fixture: it shares one connection between sessions, so the heartbeat's commit would also commit the step's pending writes. Use a file-backed SQLite database with `NullPool` (the worker test files do this).
+- `ix_tasks_claim` differs by dialect: Postgres uses `not_before NULLS FIRST, id` (so the claim query can use the index), and SQLite rejects `NULLS FIRST` in an index. `models.py` declares both, with `ddl_if` and `info={"dialect": ...}`, and `migrations/env.py` has an `include_object` filter that compares only the current dialect's index. Without the filter, `alembic check` gives random results.
 - Migration `0001` was regenerated on 2026-12-02, before any deploy. From now on, add new migrations instead of editing `0001`.
 
 ## Product decisions (2026-12-02)
@@ -67,6 +69,7 @@ _Last updated: 2026-12-02_
 
 ## Session log
 
+- 2026-12-02: Chunk 3b (worker core: leases, run_claimed, failure classification, migration 0003) built with dev, QA and a fresh senior reviewer. The review's high finding (a superseded step's writes could commit) is fixed with a version-guarded lease release. ADR-0012.
 - 2026-12-02: Chunk 3a (GitHub access for the worker: error classification, single-flight on failure, installation-id lookup) built with dev, QA and a fresh senior reviewer. ADR-0011.
 - 2026-12-02: Chunk 2 (`/odin` trigger) built with dev, QA and two senior-review rounds. Owner decisions: insiders only start work; re-trigger resumes BLOCKED, ignores PR_CREATED. Review fixes: savepoint race handling, a GitHub-accurate parser made linear-time (a crafted comment took 7.4 s), template-applied labels from outsiders ignored.
 - 2026-12-02: Chunk 1 (GitHub App auth) built under the multi-agent protocol (dev, QA, senior review, fix round). Review findings 1, 2, 4, 7, 8 fixed; 3, 5, 6 deferred to the worker chunk (see Not built #1).

@@ -1,0 +1,98 @@
+"""The step registry: which orchestrator step runs for which task state (ADR-0012).
+
+A step is an async callable ``(session, task, ctx) -> None``. It makes its own ORM changes and
+transitions on ``session`` and never commits; the worker commits (and releases the lease) after
+it returns. Only states with a registered step are ever claimed.
+
+Step authors: do not flush changes to the ``tasks`` row and then await slow work (LLM, GitHub).
+On Postgres the flushed UPDATE holds the row lock until commit, which blocks webhooks and the
+heartbeat's lease renewal.
+"""
+
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
+from datetime import datetime
+
+import httpx
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from odin.agents.protocols import ContextValidator
+from odin.config import Settings
+from odin.db.models import Repository, Task
+from odin.domain.states import TaskState
+from odin.github.app_auth import GitHubAppAuth
+from odin.github.client import GitHubGateway
+from odin.orchestrator.context import run_context_validation
+from odin.services.github_access import client_for
+from odin.worker.leases import Claim
+
+Clock = Callable[[], datetime]
+# Resolves the GitHub client for a repository inside a short transaction the worker commits.
+GitHubResolver = Callable[[AsyncSession, Repository], Awaitable[GitHubGateway]]
+
+
+class WorkerConfigError(RuntimeError):
+    """The worker is missing something a step needs (a GitHub resolver, an agent).
+
+    Treated as App-wide: the worker logs it at critical level and pauses claiming, instead of
+    failing every task one by one.
+    """
+
+
+@dataclass(frozen=True)
+class WorkerDeps:
+    """What ``run_claimed`` needs besides the database. Built once per worker process."""
+
+    settings: Settings
+    github: GitHubResolver | None = None
+    context_validator: ContextValidator | None = None
+    # Seconds between heartbeats; None = settings.worker_lease_seconds / 3. Tests shorten it.
+    heartbeat_seconds: float | None = None
+
+
+@dataclass(frozen=True)
+class StepContext:
+    claim: Claim
+    settings: Settings
+    clock: Clock
+    github: GitHubGateway | None
+    context_validator: ContextValidator | None
+
+    def now(self) -> datetime:
+        return self.clock()
+
+
+StepFn = Callable[[AsyncSession, Task, StepContext], Awaitable[None]]
+
+
+@dataclass(frozen=True)
+class Step:
+    run: StepFn
+    # Resolve a GitHub client (short transaction, committed) before running the step.
+    needs_github: bool = True
+
+
+StepRegistry = Mapping[TaskState, Step]
+
+
+def app_github_resolver(auth: GitHubAppAuth, http: httpx.AsyncClient) -> GitHubResolver:
+    """The production resolver: ``client_for`` with one shared HTTP client per worker process."""
+
+    async def resolve(session: AsyncSession, repo: Repository) -> GitHubGateway:
+        return await client_for(session, repo, auth, http=http)
+
+    return resolve
+
+
+async def validate_context_step(session: AsyncSession, task: Task, ctx: StepContext) -> None:
+    """VALIDATING_CONTEXT: evaluate the full issue context (spec §4)."""
+    if ctx.github is None:
+        raise WorkerConfigError("context validation needs a GitHub client")
+    if ctx.context_validator is None:
+        raise WorkerConfigError("no ContextValidator is configured")
+    await run_context_validation(session, task, ctx.github, ctx.context_validator, ctx.settings, now=ctx.now())
+
+
+def default_steps() -> dict[TaskState, Step]:
+    """The steps built so far (chunk 3b): context validation only."""
+    return {TaskState.VALIDATING_CONTEXT: Step(validate_context_step, needs_github=True)}
