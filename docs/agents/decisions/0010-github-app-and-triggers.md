@@ -1,6 +1,6 @@
 # 0010. Odin acts as a GitHub App, triggered by the label or `/odin`
 
-- Status: Accepted (App auth implemented; `/odin` trigger pending)
+- Status: Accepted (implemented)
 - Date: 2026-12-02 (product decision by project owner)
 
 ## Context
@@ -11,10 +11,18 @@ Odin needs a GitHub identity to read issues, comment, push branches and open PRs
    - Permissions: Contents, Issues and Pull requests read/write; Metadata read. (Statuses read/write is currently enabled but not used yet.)
    - Events: `issues`, `issue_comment`.
    - Install only on repositories Odin should work on.
-2. **Two triggers**, both subject to the trusted-commenter rule (ADR-0007):
+2. **Two triggers.** Both need an insider: applying a label needs triage access on GitHub, and `/odin` needs `author_association` in `ODIN_TRUSTED_AUTHOR_ASSOCIATIONS` (OWNER/MEMBER/COLLABORATOR). Being the issue author is **not** enough to start work, because on a public repo anyone can open an issue and runs cost money (owner decision, 2026-12-02). Issue authors can still answer Odin's questions on a running task (ADR-0007).
+   - **Issue templates and forms** apply their labels on behalf of whoever opens the issue. A `labeled` event whose sender is the issue author, where the author is not an insider, is therefore ignored (`intake.label_ignored_untrusted_template`). A missing `issue.author_association` counts as `NONE` (fail closed). Avoid putting the trigger label in templates anyway.
+   - Outsiders never reach the `/odin` parser: open-issue and insider checks run first.
    - the repository's trigger label (default `agent`);
-   - a comment containing the slash command **`/odin`** (for example `/odin fix the cart count`).
+   - a comment with a line starting with the slash command **`/odin`** (for example `/odin fix the cart count`). `domain/commands.has_odin_command` follows GitHub rendering: `/odin` inside code (fenced or indented), quotes (including lazy continuation lines) or HTML comments does not count. Only `issue_comment.created` triggers; editing a comment to add `/odin` does nothing, by design.
 3. **Not `@odin`:** `odin` and `odin-bot` are real GitHub users. An `@odin` mention would notify a stranger, and GitHub does not allow an App name that matches an existing account.
+4. **Re-triggering** (label or `/odin`) when no task is active looks at the issue's latest task:
+   - `BLOCKED`: the same task resumes (`BLOCKED → VALIDATING_CONTEXT`, event `intake.unblocked`).
+   - `PR_CREATED`: nothing starts (event `intake.trigger_ignored_pr_open`). Follow-ups belong on the PR.
+   - `FAILED`, `CANCELLED` or none: a fresh task.
+   - If an active task exists, `/odin` is an ordinary reply on it.
+   - Whether unblocking resets `fix_iterations` is undecided (memory.md open question 2); decide it with the fix loop.
 
 ## Configuration (`.env`, never committed)
 `ODIN_GITHUB_APP_ID`, `ODIN_GITHUB_APP_CLIENT_ID`, `ODIN_GITHUB_APP_PRIVATE_KEY_PATH` (`.secrets/github-app.pem`, git-ignored, chmod 600), `ODIN_GITHUB_WEBHOOK_SECRET`, `ODIN_GITHUB_BOT_LOGIN=super-coder-odin[bot]`. In development, webhooks go to a smee.io channel that is forwarded to localhost.
@@ -23,7 +31,7 @@ Odin needs a GitHub identity to read issues, comment, push branches and open PRs
 - [x] Replace `ODIN_GITHUB_TOKEN` auth in `github/client.py` with App JWT → installation-token auth (`github/app_auth.py`). The installation ID comes from each webhook payload's `installation.id` and is stored on `Repository.installation_id`.
   Decided token-caching, retry and error behaviour is listed in the `github/app_auth.py` module docstring.
 - [x] `ODIN_GITHUB_BOT_LOGIN` defaults to empty (`odin-bot` is a real user); empty matches nobody. Self-detection needs no configuration: a comment is Odin's own if `performed_via_github_app.id` equals `ODIN_GITHUB_APP_ID`, the login matches the bot login, or the body has `CLARIFICATION_MARKER`.
-- [ ] Add the `/odin` command to `handle_issue_comment_created`. It creates the task if none is active, using the same trust rule.
+- [x] Add the `/odin` command to `handle_issue_comment_created` (insiders only; re-trigger rules above).
 - [x] Remove `ODIN_GITHUB_TOKEN` from config and `.env.example`. (Remove it from your local `.env` too; it is ignored now.)
 
 ## Consequences

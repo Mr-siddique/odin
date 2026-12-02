@@ -95,6 +95,9 @@ def issue_payload(
             "state": "open",
             "html_url": "https://gh/acme/shop/issues/7",
             "user": {"login": ISSUE_AUTHOR},
+            # Realistic: GitHub always sends this. The author labelling their own issue is an
+            # insider here; an outsider author labelling looks like a template (ADR-0010).
+            "author_association": "OWNER",
         },
     }
     if label is not None:

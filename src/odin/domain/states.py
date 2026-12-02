@@ -60,7 +60,8 @@ def allowed_transitions(state: TaskState) -> frozenset[TaskState]:
     if state in TERMINAL_STATES:
         return frozenset()
     if state is S.BLOCKED:
-        return frozenset({S.CANCELLED})
+        # A human re-trigger (label or /odin) resumes the same task from re-validation.
+        return frozenset({S.VALIDATING_CONTEXT, S.CANCELLED})
     return _FORWARD.get(state, frozenset()) | _ESCAPES
 
 

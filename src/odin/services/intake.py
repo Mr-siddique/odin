@@ -8,14 +8,17 @@ from typing import Any
 
 import structlog
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.exc import StaleDataError
 
-from odin.config import Settings
+from odin.config import Settings, get_settings
 from odin.db.models import Repository, Task, TaskTransition
+from odin.domain.commands import ODIN_COMMAND, has_odin_command
 from odin.domain.states import EXECUTION_STATES, TaskState
-from odin.domain.trust import is_trusted_commenter
+from odin.domain.trust import can_start_task, is_trusted_commenter
 from odin.orchestrator.comments import is_odin_authored
-from odin.services.tasks import find_active_task, record_event, transition
+from odin.services.tasks import find_active_task, find_latest_task, record_event, transition
 
 log = structlog.get_logger()
 
@@ -102,8 +105,17 @@ def _is_own_edit(payload: dict[str, Any], settings: Settings) -> bool:
 
 
 async def handle_issue_labeled(
-    session: AsyncSession, payload: dict[str, Any], *, repo: RepoArg = UNRESOLVED
+    session: AsyncSession,
+    payload: dict[str, Any],
+    *,
+    repo: RepoArg = UNRESOLVED,
+    settings: Settings | None = None,
 ) -> Task | None:
+    """The trigger label starts, unblocks or (with a PR open) ignores a task (ADR-0010).
+
+    ``settings`` defaults to ``get_settings()`` for callers that do not pass it.
+    """
+    settings = settings or get_settings()
     repo = await _resolve(session, payload, repo)
     if repo is None:
         return None
@@ -114,11 +126,113 @@ async def handle_issue_labeled(
     if issue.get("pull_request") or issue.get("state") != "open":
         return None
 
+    # Outsiders cannot label issues by hand, so "the issue author labelled it" plus "the author is
+    # not an insider" means an issue template or form applied the label at creation. Ignore it.
+    sender = (payload.get("sender") or {}).get("login")
+    issue_author = (issue.get("user") or {}).get("login")
+    if (
+        sender
+        and sender == issue_author
+        and not can_start_task(
+            author_association=issue.get("author_association"),
+            trusted_associations=settings.trusted_author_associations,
+        )
+    ):
+        log.info("intake.label_ignored_untrusted_template", repo=repo.full_name, sender=sender)
+        return None
+
     existing = await find_active_task(session, repo.id, issue["number"])
     if existing is not None:
         log.info("intake.task_exists", task_id=existing.id)
         return existing
 
+    sender = (payload.get("sender") or {}).get("login")
+    task = await _start_or_resume(
+        session,
+        repo,
+        issue,
+        trigger="label",
+        event_kind="intake.labeled",
+        event_data={"sender": sender},
+        create_reason="agent label applied",
+        unblock_reason="agent label re-applied: unblocked",
+    )
+    if task is None:  # lost a race with a concurrent trigger: same outcome as "task exists"
+        task = await find_active_task(session, repo.id, issue["number"])
+        if task is not None:
+            log.info("intake.task_exists", task_id=task.id)
+    return task
+
+
+async def _start_or_resume(
+    session: AsyncSession,
+    repo: Repository,
+    issue: dict[str, Any],
+    *,
+    trigger: str,
+    event_kind: str,
+    event_data: dict[str, Any],
+    create_reason: str,
+    unblock_reason: str,
+) -> Task | None:
+    """A trigger arrived while the issue has no active task. Decide by the latest task:
+
+    - BLOCKED: resume that same task from re-validation (``intake.unblocked``).
+    - PR_CREATED: start nothing; record ``intake.trigger_ignored_pr_open`` and return it.
+    - FAILED, CANCELLED or none: create a fresh task.
+
+    Returns None only if a concurrent trigger won the race; the caller re-reads the active task.
+    """
+    latest = await find_latest_task(session, repo.id, issue["number"])
+    if latest is not None and latest.state is TaskState.BLOCKED:
+        return latest if await _unblock(session, latest, reason=unblock_reason, event_data=event_data) else None
+    if latest is not None and latest.state is TaskState.PR_CREATED:
+        record_event(
+            session, latest, "intake.trigger_ignored_pr_open", {"sender": event_data.get("sender"), "trigger": trigger}
+        )
+        return latest
+    return await _create_task(session, repo, issue, event_kind=event_kind, event_data=event_data, reason=create_reason)
+
+
+async def _unblock(session: AsyncSession, task: Task, *, reason: str, event_data: dict[str, Any]) -> bool:
+    """BLOCKED -> VALIDATING_CONTEXT on the same task. False if a concurrent trigger got there first.
+
+    The task becomes active again, so ``uq_tasks_active_issue`` applies. The update runs in a
+    savepoint: a concurrent unblock fails the ``Task.version`` check (StaleDataError) and a
+    concurrent active task fails the index (IntegrityError); either way only this update is
+    rolled back.
+    """
+    task_id = task.id  # read before the savepoint: a rollback expires ``task``
+    await session.flush()  # keep earlier pending work (e.g. installation_id) out of the savepoint
+    try:
+        async with session.begin_nested():
+            await transition(session, task, TaskState.VALIDATING_CONTEXT, reason)
+            task.context_revision += 1
+            await session.flush()
+    except (IntegrityError, StaleDataError):
+        log.info("intake.unblock_race_lost", task_id=task_id)
+        return False
+    record_event(session, task, "intake.unblocked", event_data)
+    return True
+
+
+async def _create_task(
+    session: AsyncSession,
+    repo: Repository,
+    issue: dict[str, Any],
+    *,
+    event_kind: str,
+    event_data: dict[str, Any],
+    reason: str,
+) -> Task | None:
+    """Create a task for ``issue`` and move it to VALIDATING_CONTEXT. Shared by both triggers.
+
+    Returns None if a concurrent delivery created the active task first: the insert collides on
+    ``uq_tasks_active_issue`` (raised at flush on Postgres). The insert runs in a savepoint, so
+    only it is rolled back; the caller's WebhookDelivery row and other work survive, and the
+    caller re-reads the winner with ``find_active_task``. The route's commit-time IntegrityError
+    handler remains as a backstop.
+    """
     task = Task(
         repository_id=repo.id,
         issue_number=issue["number"],
@@ -126,13 +240,18 @@ async def handle_issue_labeled(
         issue_url=issue.get("html_url", ""),
         state=TaskState.RECEIVED,
     )
-    session.add(task)
-    await session.flush()
-    record_event(session, task, "intake.labeled", {"sender": (payload.get("sender") or {}).get("login")})
+    repo_name = repo.full_name
+    await session.flush()  # keep earlier pending work (e.g. installation_id) out of the savepoint
+    try:
+        async with session.begin_nested():
+            session.add(task)
+            await session.flush()
+    except IntegrityError:
+        log.info("intake.task_create_race_lost", repo=repo_name, issue=issue["number"])
+        return None
+    record_event(session, task, event_kind, event_data)
     # Creation is the one transition with no from_state, so it is recorded directly.
-    session.add(
-        TaskTransition(task_id=task.id, from_state=None, to_state=TaskState.RECEIVED, reason="agent label applied")
-    )
+    session.add(TaskTransition(task_id=task.id, from_state=None, to_state=TaskState.RECEIVED, reason=reason))
     await transition(session, task, TaskState.VALIDATING_CONTEXT, "begin context evaluation")
     return task
 
@@ -153,21 +272,60 @@ async def handle_issue_comment_created(
 ) -> Task | None:
     """A trusted reply resumes *evaluation*, never execution (spec §17.3, ADR-0007).
 
+    With no active task, an insider's ``/odin`` starts or unblocks one (ADR-0010). With an active task,
+    a comment containing ``/odin`` is just another reply; it never creates a second task.
+
     Closing the issue or removing the label does not stop a task: once started, Odin finishes.
     """
     if payload["issue"].get("pull_request") or _is_own_comment(payload, settings):
         return None
-    task = await _active_task_for(session, payload, repo)
-    if task is None:
+    resolved = await _resolve(session, payload, repo)
+    if resolved is None:
         return None
-
+    issue = payload["issue"]
     comment = payload.get("comment") or {}
     trusted = is_trusted_commenter(
         login=(comment.get("user") or {}).get("login", ""),
         author_association=comment.get("author_association"),
-        issue_author=((payload["issue"].get("user") or {}).get("login", "")),
+        issue_author=((issue.get("user") or {}).get("login", "")),
         trusted_associations=settings.trusted_author_associations,
     )
+
+    task = await find_active_task(session, resolved.id, issue["number"])
+    if task is None:
+        # No active task: only an insider's /odin on an open issue starts (or unblocks) one (ADR-0010).
+        # The cheap checks run first so outsiders never reach the full command parser.
+        if issue.get("pull_request") or issue.get("state") != "open":
+            return None
+        body = comment.get("body") or ""
+        if not can_start_task(
+            author_association=comment.get("author_association"),
+            trusted_associations=settings.trusted_author_associations,
+        ):
+            # Untrusted commenters never reach the full parser: a linear substring check decides
+            # whether to log (at most one info line per delivery, only if "/odin" appears).
+            if ODIN_COMMAND in body:
+                log.info("intake.command_ignored_untrusted", repo=resolved.full_name, sender=_sender(payload))
+            return None
+        if not has_odin_command(body):
+            return None
+        created = await _start_or_resume(
+            session,
+            resolved,
+            issue,
+            trigger="command",
+            event_kind="intake.command",
+            event_data={"sender": _sender(payload), "comment_id": comment.get("id")},
+            create_reason="/odin command",
+            unblock_reason="/odin command: unblocked",
+        )
+        if created is not None:
+            return created
+        # Lost a race with a concurrent trigger: treat this comment as a reply on the winner.
+        task = await find_active_task(session, resolved.id, issue["number"])
+        if task is None:
+            return None
+
     if not trusted:
         record_event(session, task, "intake.comment_ignored_untrusted", {"sender": _sender(payload)})
         return task

@@ -34,6 +34,17 @@ async def find_active_task(session: AsyncSession, repository_id: int, issue_numb
     return (await session.execute(stmt)).scalar_one_or_none()
 
 
+async def find_latest_task(session: AsyncSession, repository_id: int, issue_number: int) -> Task | None:
+    """The most recent task (highest id) for an issue, whatever its state."""
+    stmt = (
+        select(Task)
+        .where(Task.repository_id == repository_id, Task.issue_number == issue_number)
+        .order_by(Task.id.desc())
+        .limit(1)
+    )
+    return (await session.execute(stmt)).scalar_one_or_none()
+
+
 async def is_superseded(session: AsyncSession, task_id: int, expected_version: int) -> bool:
     """True if the task changed since a worker claimed it (e.g. the issue was edited mid-run).
 

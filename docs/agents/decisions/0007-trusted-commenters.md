@@ -12,6 +12,7 @@ On a public repository, anyone can comment. If any comment could answer a clarif
   - do not trigger re-evaluation. The webhook records `intake.comment_ignored_untrusted` and stops.
   - are **removed** from the issue snapshot before it reaches the context validator (`orchestrator.context.trusted_view`).
 - Odin's own comments stay in the snapshot so the validator can see what was already asked.
+- This rule decides who may *supply context*, not who may *start or unblock work* (which spends money). Starting work by `/odin` needs an insider association; being the issue author is not enough (ADR-0010).
 - Issue *edits* are treated as trusted, because GitHub only allows the author or users with triage access to edit.
 
 ## Alternatives considered

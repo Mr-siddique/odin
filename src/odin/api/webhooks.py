@@ -49,7 +49,7 @@ async def github_webhook(
     task = None
     match (x_github_event, action):
         case ("issues", "labeled"):
-            task = await intake.handle_issue_labeled(session, payload, repo=repo)
+            task = await intake.handle_issue_labeled(session, payload, repo=repo, settings=settings)
         case ("issues", "edited"):
             task = await intake.handle_issue_edited(session, payload, settings, repo=repo)
         case ("issue_comment", "created"):

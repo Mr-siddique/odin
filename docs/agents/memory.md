@@ -29,7 +29,7 @@ _Last updated: 2026-12-02_
 5. GitHub client methods for branches, pushes and PR creation. PR creation must call the gate (G2).
 6. Cost/usage tracking: agents should emit `TaskEvent(kind="agent.usage")` with model, tokens and cost.
 7. ~~Dashboard UI~~: **deferred** until the backend works end to end (see product decision 6).
-8. **`/odin` comment trigger** (ADR-0010). App auth is done; nothing constructs a `GitHubClient` yet (the worker will, from `Repository.installation_id`).
+8. ~~`/odin` comment trigger~~: done (ADR-0010). Nothing constructs a `GitHubClient` yet; the worker will, from `Repository.installation_id`.
 
 ## Gotchas learned
 
@@ -50,18 +50,20 @@ _Last updated: 2026-12-02_
 4. No timeout while waiting. Odin waits for a reply webhook (ADR-0008).
 5. A reply that doesn't answer gets a "still waiting" note. With no reply, reminders go out at 1d, 2d and 4d, max 3 (ADR-0008).
 6. **No dashboard UI for now.** Focus on the backend pipeline first. Keep the existing small `/api` endpoints (repository registration and task inspection, useful for debugging), but don't extend them for dashboard needs. Keep writing `TaskEvent`s, including `agent.usage` for cost, so the data exists when the dashboard is built.
-7. Triggers: the `agent` label **and** a `/odin` comment. Odin acts as GitHub App `super-coder-odin`, not a personal token (ADR-0010).
+7. Triggers: the `agent` label **and** a `/odin` comment, both insiders only (issue authors can answer questions but not start work). Re-trigger: BLOCKED resumes, PR_CREATED is ignored, FAILED/CANCELLED starts fresh. Odin acts as GitHub App `super-coder-odin`, not a personal token (ADR-0010).
 
 ## Open questions
 
 1. Should a trusted **comment** (not an edit) posted mid-run also interrupt the run? Currently it is only recorded.
-2. Should an issue edit reset the `fix_iterations` budget?
-3. BLOCKED vs FAILED semantics (scenario F) and recovery. Re-labelling after BLOCKED or FAILED currently creates a fresh task.
+2. Should an issue edit, or unblocking a BLOCKED task (ADR-0010), reset the `fix_iterations` budget? Decide with the fix loop.
+3. BLOCKED vs FAILED semantics (scenario F). Re-trigger recovery is decided (ADR-0010: BLOCKED resumes, FAILED/CANCELLED starts fresh); when to *choose* BLOCKED vs FAILED is still open.
 4. What counts as a "substantial" fix iteration (§8)? For now, every fix commit counts.
 5. Is ADR-0008's reading of "1d–2d–4d" (reminders only when there is no reply) right?
+6. If a PR Odin opened is closed without merging, the task stays `PR_CREATED` and re-triggering is ignored. Should Odin listen for `pull_request.closed` and allow a fresh run? (Needs the `pull_request` webhook event.)
 
 ## Session log
 
+- 2026-12-02: Chunk 2 (`/odin` trigger) built with dev, QA and two senior-review rounds. Owner decisions: insiders only start work; re-trigger resumes BLOCKED, ignores PR_CREATED. Review fixes: savepoint race handling, a GitHub-accurate parser made linear-time (a crafted comment took 7.4 s), template-applied labels from outsiders ignored.
 - 2026-12-02: Chunk 1 (GitHub App auth) built under the multi-agent protocol (dev, QA, senior review, fix round). Review findings 1, 2, 4, 7, 8 fixed; 3, 5, 6 deferred to the worker chunk (see Not built #1).
 - 2026-12-02: GitHub App `super-coder-odin` created and installed; private sandbox repo `Mr-siddique/odin-sandbox` (with `agent` label) created; local Postgres running via Docker.
 - 2026-12-02: Dashboard UI deferred until the backend works well.
