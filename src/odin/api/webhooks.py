@@ -12,6 +12,8 @@ from odin.db.session import get_session
 from odin.github.signature import verify_signature
 from odin.services import intake
 
+_HANDLED_EVENTS = frozenset({("issues", "labeled"), ("issues", "edited"), ("issue_comment", "created")})
+
 router = APIRouter(prefix="/webhooks", tags=["webhooks"])
 log = structlog.get_logger()
 
@@ -40,14 +42,18 @@ async def github_webhook(
         await session.rollback()
         return {"status": "duplicate"}
 
+    handled = (x_github_event, action) in _HANDLED_EVENTS
+    # One repo lookup per delivery: record the installation, then hand the repo to the handler.
+    repo = await intake.record_installation(session, payload, handled=handled)
+
     task = None
     match (x_github_event, action):
         case ("issues", "labeled"):
-            task = await intake.handle_issue_labeled(session, payload)
+            task = await intake.handle_issue_labeled(session, payload, repo=repo)
         case ("issues", "edited"):
-            task = await intake.handle_issue_edited(session, payload, settings)
+            task = await intake.handle_issue_edited(session, payload, settings, repo=repo)
         case ("issue_comment", "created"):
-            task = await intake.handle_issue_comment_created(session, payload, settings)
+            task = await intake.handle_issue_comment_created(session, payload, settings, repo=repo)
         case _:
             pass
 

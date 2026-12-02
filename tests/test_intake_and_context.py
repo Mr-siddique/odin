@@ -238,6 +238,20 @@ async def test_edit_while_waiting_triggers_revalidation(
     assert (await _task(session)).state is TaskState.VALIDATING_CONTEXT
 
 
+async def test_human_edit_of_issue_created_by_odin_still_revalidates(
+    client: AsyncClient, session: AsyncSession, repo: Repository, settings: Settings
+) -> None:
+    # issue.performed_via_github_app says who *created* the issue, not who made this edit, so it must
+    # not make a human's edit look like Odin's own.
+    settings.github_app_id = "6026421"
+    await send_webhook(client, "issues", issue_payload("labeled"), "d1")
+    await _validate(session, FakeGitHub(), ScriptedValidator(INSUFFICIENT), settings)
+    edited = issue_payload("edited", label=None)
+    edited["issue"]["performed_via_github_app"] = {"id": 6026421}
+    await send_webhook(client, "issues", edited, "e1")
+    assert (await _task(session)).state is TaskState.VALIDATING_CONTEXT
+
+
 async def test_stale_worker_write_is_rejected(session: AsyncSession, repo: Repository) -> None:
     task = Task(repository_id=repo.id, issue_number=1, state=TaskState.IMPLEMENTING)
     session.add(task)

@@ -15,7 +15,7 @@ from odin.db.models import Clarification, Task, utcnow
 from odin.domain.states import TaskState
 from odin.domain.trust import is_trusted_commenter
 from odin.github.client import GitHubGateway, IssueSnapshot
-from odin.orchestrator.comments import CLARIFICATION_MARKER, comment_link
+from odin.orchestrator.comments import CLARIFICATION_MARKER, comment_link, is_odin_authored
 from odin.orchestrator.reminders import schedule_reminders
 from odin.services.tasks import record_event, transition
 
@@ -59,8 +59,7 @@ def trusted_view(snapshot: IssueSnapshot, settings: Settings) -> IssueSnapshot:
     kept = [
         c
         for c in snapshot.comments
-        if c.author == settings.github_bot_login
-        or CLARIFICATION_MARKER in c.body
+        if is_odin_authored(settings, login=c.author, via_app_id=c.via_app_id, body=c.body)
         or is_trusted_commenter(
             login=c.author,
             author_association=c.author_association,

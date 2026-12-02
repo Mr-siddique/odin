@@ -29,6 +29,7 @@ class RepositoryOut(RepositoryIn):
     model_config = ConfigDict(from_attributes=True)
     id: int
     enabled: bool
+    installation_id: int | None = None
 
 
 class TaskSummary(BaseModel):

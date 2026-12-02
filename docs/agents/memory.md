@@ -14,9 +14,14 @@ _Last updated: 2026-12-02_
 - Context-validation step: posts focused clarifications, suppresses identical repeats and re-evaluates the full history after a reply. Spec scenarios B, C and D are covered by tests.
 - DB models for tasks, transitions, events, clarifications, approvals, findings and webhook deliveries, plus Alembic migration `0001`.
 - Dashboard read API under `/api` (bearer token).
+- GitHub App auth (ADR-0010): `github/app_auth.py` signs RS256 App JWTs and caches installation tokens per installation (refresh with <5 min left, one request per installation under concurrency). `GitHubClient(auth, installation_id)` sends the installation token and retries once on 401. `Repository.installation_id` (migration `0002`) is learned from each webhook's `installation.id`; `intake.record_installation` is its only writer, called once per delivery by the route. `GitHubClient` refuses any URL outside `api_url` (scheme/host/port, path boundary, no userinfo, no redirects), so the token never leaves GitHub. A 401 invalidates the cached token only if it is still the token that failed. Odin's own comments are detected by `performed_via_github_app.id == ODIN_GITHUB_APP_ID`, the bot login, or `CLARIFICATION_MARKER` (`orchestrator/comments.is_odin_authored`). `ODIN_GITHUB_TOKEN` is gone.
 
 **Not built yet** (rough order)
 1. **Worker / job runner** that picks up tasks in actionable states (`VALIDATING_CONTEXT`, `READY_TO_START`, `FIXING`, …) and runs the orchestrator steps. Intended design: DB-as-queue with `SELECT … FOR UPDATE SKIP LOCKED` (see ADR-0003).
+   Carried over from the chunk 1 review (must land with the worker):
+   - Treat `Repository.installation_id` as a cache: if it is missing or the token exchange returns 404, look it up via `GET /repos/{owner}/{repo}/installation` (App JWT), store it, and move the task to `BLOCKED` if that fails.
+   - Token exchange single-flight on failure, plus backoff (today each waiter retries in turn after a failed exchange), and 403/429 rate-limit backoff.
+   - Give `GitHubAppAuthError` `status_code` / `transient` so the worker can tell retryable from fatal errors.
 1a. **Reminder job**: periodically run `due_reminder_tasks` and `send_reminder_if_due` (ADR-0008).
 2. **Concrete `ContextValidator`** (LLM-backed). Only the Protocol exists.
 3. **Isolated workspace**: clone the target repo into a sandbox (container) per task, with no host credentials (G6).
@@ -24,7 +29,7 @@ _Last updated: 2026-12-02_
 5. GitHub client methods for branches, pushes and PR creation. PR creation must call the gate (G2).
 6. Cost/usage tracking: agents should emit `TaskEvent(kind="agent.usage")` with model, tokens and cost.
 7. ~~Dashboard UI~~: **deferred** until the backend works end to end (see product decision 6).
-8. **GitHub App auth + `/odin` trigger** (ADR-0010). The App `super-coder-odin` exists and is configured; the code still uses a token.
+8. **`/odin` comment trigger** (ADR-0010). App auth is done; nothing constructs a `GitHubClient` yet (the worker will, from `Repository.installation_id`).
 
 ## Gotchas learned
 
@@ -33,6 +38,8 @@ _Last updated: 2026-12-02_
 - Migration `0001` verified on real Postgres 17 (Docker) on 2026-12-02: upgrade, `alembic check` and the partial index all OK.
 - `uv run alembic …` reads `ODIN_DATABASE_URL`. Point it at a scratch SQLite file to test migrations without Docker.
 - Repeated questions are detected by a normalized hash of the question list (`Clarification.questions_hash`), not the comment body.
+- Migration `0002` (`repositories.installation_id`) verified on SQLite and Postgres 17 on 2026-12-02: upgrade, `alembic check`, downgrade to `0001` and re-upgrade.
+- `issue.performed_via_github_app` in an `issues.edited` payload describes who *created* the issue, not who edited it. Only `sender` identifies the editor (regression test in `test_intake_and_context.py`).
 - Migration `0001` was regenerated on 2026-12-02, before any deploy. From now on, add new migrations instead of editing `0001`.
 
 ## Product decisions (2026-12-02)
@@ -55,6 +62,7 @@ _Last updated: 2026-12-02_
 
 ## Session log
 
+- 2026-12-02: Chunk 1 (GitHub App auth) built under the multi-agent protocol (dev, QA, senior review, fix round). Review findings 1, 2, 4, 7, 8 fixed; 3, 5, 6 deferred to the worker chunk (see Not built #1).
 - 2026-12-02: GitHub App `super-coder-odin` created and installed; private sandbox repo `Mr-siddique/odin-sandbox` (with `agent` label) created; local Postgres running via Docker.
 - 2026-12-02: Dashboard UI deferred until the backend works well.
 - 2026-12-02: Product decisions recorded as ADR-0006 to ADR-0009, with tests. The owner asked to keep initialization lean: no further feature code without being asked.

@@ -19,11 +19,17 @@ class Settings(BaseSettings):
 
     # GitHub
     github_api_url: str = "https://api.github.com"
-    github_token: SecretStr = SecretStr("")
+    # GitHub App identity (ADR-0010). The JWT issuer is the Client ID if set, else the numeric App ID.
+    github_app_id: str = ""
+    github_app_client_id: str = ""
+    # Path to the App's private key (.pem). Relative paths resolve against the working directory.
+    github_app_private_key_path: str = ""
     # Empty secret = every webhook is rejected (fail closed).
     github_webhook_secret: SecretStr = SecretStr("")
-    # Login of the GitHub account Odin posts as; its own comments never trigger re-evaluation.
-    github_bot_login: str = "odin-bot"
+    # Login of the GitHub account Odin posts as (e.g. "super-coder-odin[bot]"); its own comments never
+    # trigger re-evaluation. Empty by default: a real user's login here would silence that user.
+    # Empty matches nobody; CLARIFICATION_MARKER remains the primary self-detection.
+    github_bot_login: str = ""
 
     # Only comments from the issue author or these GitHub author associations can supply context.
     # Everyone else's comments are ignored for re-evaluation and hidden from the validator (ADR-0007).
@@ -36,6 +42,17 @@ class Settings(BaseSettings):
     # Per-repository defaults (overridable on each Repository row).
     default_trigger_label: str = "agent"
     default_max_fix_iterations: int = 3
+
+    def is_own_app(self, app_id: object) -> bool:
+        """True only if ``app_id`` is this App's numeric ID (``github_app_id`` set and numeric)."""
+        configured = self.github_app_id.strip()
+        if not configured.isdigit() or not isinstance(app_id, int) or isinstance(app_id, bool):
+            return False
+        return app_id == int(configured)
+
+    def is_bot_login(self, login: str | None) -> bool:
+        """True only for Odin's own configured login. An empty setting or login never matches."""
+        return bool(self.github_bot_login) and bool(login) and login == self.github_bot_login
 
 
 @lru_cache

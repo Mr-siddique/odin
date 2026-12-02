@@ -14,35 +14,97 @@ from odin.config import Settings
 from odin.db.models import Repository, Task, TaskTransition
 from odin.domain.states import EXECUTION_STATES, TaskState
 from odin.domain.trust import is_trusted_commenter
-from odin.orchestrator.comments import CLARIFICATION_MARKER
+from odin.orchestrator.comments import is_odin_authored
 from odin.services.tasks import find_active_task, record_event, transition
 
 log = structlog.get_logger()
 
 
-async def _configured_repo(session: AsyncSession, payload: dict[str, Any]) -> Repository | None:
-    full_name = payload.get("repository", {}).get("full_name")
+class _Unresolved:
+    """Sentinel: the caller did not look up the repository; the handler must do it."""
+
+
+UNRESOLVED = _Unresolved()
+# What the webhook route passes to handlers: the repo it already resolved (or None if the repo is
+# not configured), so each delivery does a single lookup. Direct callers may omit it.
+RepoArg = Repository | None | _Unresolved
+
+
+async def _configured_repo(
+    session: AsyncSession, payload: dict[str, Any], *, log_level: str = "info"
+) -> Repository | None:
+    """Pure lookup of the enabled Repository the payload refers to. Never writes."""
+    full_name = (payload.get("repository") or {}).get("full_name")
     if not full_name:
         return None
     repo = (await session.execute(select(Repository).where(Repository.full_name == full_name))).scalar_one_or_none()
     if repo is None or not repo.enabled:
-        log.info("intake.repo_not_configured", repo=full_name)
+        if log_level == "debug":
+            log.debug("intake.repo_not_configured", repo=full_name)
+        else:
+            log.info("intake.repo_not_configured", repo=full_name)
         return None
     return repo
+
+
+async def _resolve(session: AsyncSession, payload: dict[str, Any], repo: RepoArg) -> Repository | None:
+    if isinstance(repo, _Unresolved):
+        return await _configured_repo(session, payload)
+    return repo
+
+
+async def record_installation(
+    session: AsyncSession, payload: dict[str, Any], *, handled: bool = True
+) -> Repository | None:
+    """Look up the payload's repo once and record its ``installation.id`` (ADR-0010).
+
+    Called by the webhook route for every signed, non-duplicate delivery, whatever the event, so
+    events no handler acts on (or that a handler skips, such as Odin's own comments) still keep
+    the ID current. This is the only writer of ``Repository.installation_id``. Returns the
+    configured repo (or None) for the route to hand to the event handler. ``handled=False`` logs
+    an unconfigured repo at debug level.
+    """
+    repo = await _configured_repo(session, payload, log_level="info" if handled else "debug")
+    if repo is not None:
+        _remember_installation(repo, payload)
+    return repo
+
+
+def _remember_installation(repo: Repository, payload: dict[str, Any]) -> None:
+    """Keep the GitHub App installation that covers this repo current. Never clears it."""
+    installation_id = (payload.get("installation") or {}).get("id")
+    if not isinstance(installation_id, int) or isinstance(installation_id, bool) or installation_id <= 0:
+        return
+    if repo.installation_id != installation_id:
+        log.info(
+            "intake.installation_updated",
+            repo=repo.full_name,
+            old_installation_id=repo.installation_id,
+            installation_id=installation_id,
+        )
+        repo.installation_id = installation_id
 
 
 def _is_own_comment(payload: dict[str, Any], settings: Settings) -> bool:
     sender = payload.get("sender") or {}
     comment = payload.get("comment") or {}
-    return (
-        sender.get("login") == settings.github_bot_login
-        or (comment.get("user") or {}).get("login") == settings.github_bot_login
-        or CLARIFICATION_MARKER in (comment.get("body") or "")
+    via_app_id = (comment.get("performed_via_github_app") or {}).get("id")
+    body = comment.get("body")
+    return is_odin_authored(settings, login=sender.get("login"), via_app_id=via_app_id, body=body) or is_odin_authored(
+        settings, login=(comment.get("user") or {}).get("login"), via_app_id=None, body=None
     )
 
 
-async def handle_issue_labeled(session: AsyncSession, payload: dict[str, Any]) -> Task | None:
-    repo = await _configured_repo(session, payload)
+def _is_own_edit(payload: dict[str, Any], settings: Settings) -> bool:
+    # Only the sender identifies who made this edit. issue.performed_via_github_app describes how the
+    # issue was *created*, so using it would ignore human edits to any issue Odin opened.
+    return is_odin_authored(settings, login=_sender(payload), via_app_id=None, body=None)
+
+
+async def handle_issue_labeled(
+    session: AsyncSession, payload: dict[str, Any], *, repo: RepoArg = UNRESOLVED
+) -> Task | None:
+    repo = await _resolve(session, payload, repo)
     if repo is None:
         return None
     if (payload.get("label") or {}).get("name") != repo.trigger_label:
@@ -79,15 +141,15 @@ def _sender(payload: dict[str, Any]) -> str | None:
     return (payload.get("sender") or {}).get("login")
 
 
-async def _active_task_for(session: AsyncSession, payload: dict[str, Any]) -> Task | None:
-    repo = await _configured_repo(session, payload)
+async def _active_task_for(session: AsyncSession, payload: dict[str, Any], repo_arg: RepoArg) -> Task | None:
+    repo = await _resolve(session, payload, repo_arg)
     if repo is None:
         return None
     return await find_active_task(session, repo.id, payload["issue"]["number"])
 
 
 async def handle_issue_comment_created(
-    session: AsyncSession, payload: dict[str, Any], settings: Settings
+    session: AsyncSession, payload: dict[str, Any], settings: Settings, *, repo: RepoArg = UNRESOLVED
 ) -> Task | None:
     """A trusted reply resumes *evaluation*, never execution (spec §17.3, ADR-0007).
 
@@ -95,7 +157,7 @@ async def handle_issue_comment_created(
     """
     if payload["issue"].get("pull_request") or _is_own_comment(payload, settings):
         return None
-    task = await _active_task_for(session, payload)
+    task = await _active_task_for(session, payload, repo)
     if task is None:
         return None
 
@@ -118,7 +180,9 @@ async def handle_issue_comment_created(
     return task
 
 
-async def handle_issue_edited(session: AsyncSession, payload: dict[str, Any], settings: Settings) -> Task | None:
+async def handle_issue_edited(
+    session: AsyncSession, payload: dict[str, Any], settings: Settings, *, repo: RepoArg = UNRESOLVED
+) -> Task | None:
     """An edit always forces re-validation against the latest description (ADR-0006).
 
     Mid-run, this interrupts the current step: the state change bumps ``Task.version`` so the
@@ -126,9 +190,9 @@ async def handle_issue_edited(session: AsyncSession, payload: dict[str, Any], se
     existing branch and applies only the delta. GitHub only lets the author or triagers edit,
     so edits are trusted.
     """
-    if _sender(payload) == settings.github_bot_login:
+    if _is_own_edit(payload, settings):
         return None
-    task = await _active_task_for(session, payload)
+    task = await _active_task_for(session, payload, repo)
     if task is None:
         return None
 

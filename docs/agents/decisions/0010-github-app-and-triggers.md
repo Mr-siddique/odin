@@ -1,6 +1,6 @@
 # 0010. Odin acts as a GitHub App, triggered by the label or `/odin`
 
-- Status: Accepted (code changes pending)
+- Status: Accepted (App auth implemented; `/odin` trigger pending)
 - Date: 2026-12-02 (product decision by project owner)
 
 ## Context
@@ -19,10 +19,12 @@ Odin needs a GitHub identity to read issues, comment, push branches and open PRs
 ## Configuration (`.env`, never committed)
 `ODIN_GITHUB_APP_ID`, `ODIN_GITHUB_APP_CLIENT_ID`, `ODIN_GITHUB_APP_PRIVATE_KEY_PATH` (`.secrets/github-app.pem`, git-ignored, chmod 600), `ODIN_GITHUB_WEBHOOK_SECRET`, `ODIN_GITHUB_BOT_LOGIN=super-coder-odin[bot]`. In development, webhooks go to a smee.io channel that is forwarded to localhost.
 
-## Code changes needed (not done yet)
-- Replace `ODIN_GITHUB_TOKEN` auth in `github/client.py` with App JWT → installation-token auth. The installation ID comes from each webhook payload's `installation.id`.
-- Add the `/odin` command to `handle_issue_comment_created`. It creates the task if none is active, using the same trust rule.
-- Remove `ODIN_GITHUB_TOKEN` from config and `.env`.
+## Code changes needed
+- [x] Replace `ODIN_GITHUB_TOKEN` auth in `github/client.py` with App JWT → installation-token auth (`github/app_auth.py`). The installation ID comes from each webhook payload's `installation.id` and is stored on `Repository.installation_id`.
+  Decided token-caching, retry and error behaviour is listed in the `github/app_auth.py` module docstring.
+- [x] `ODIN_GITHUB_BOT_LOGIN` defaults to empty (`odin-bot` is a real user); empty matches nobody. Self-detection needs no configuration: a comment is Odin's own if `performed_via_github_app.id` equals `ODIN_GITHUB_APP_ID`, the login matches the bot login, or the body has `CLARIFICATION_MARKER`.
+- [ ] Add the `/odin` command to `handle_issue_comment_created`. It creates the task if none is active, using the same trust rule.
+- [x] Remove `ODIN_GITHUB_TOKEN` from config and `.env.example`. (Remove it from your local `.env` too; it is ignored now.)
 
 ## Consequences
 - PRs come from the bot, so humans can review and approve them.

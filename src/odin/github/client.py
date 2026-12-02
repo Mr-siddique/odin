@@ -1,11 +1,16 @@
 """Thin GitHub REST client. Everything else depends on the ``GitHubGateway`` protocol so
 tests can use a fake and the transport (REST, GraphQL, App auth) can change freely."""
 
+from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Protocol
 
 import httpx
+
+from odin.github.app_auth import GitHubAppAuth
+
+_HEADERS = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
 
 
 @dataclass(frozen=True)
@@ -17,6 +22,8 @@ class IssueComment:
     created_at: datetime
     # GitHub's relationship of the author to the repo: OWNER, MEMBER, COLLABORATOR, CONTRIBUTOR, NONE, ...
     author_association: str = "NONE"
+    # ``performed_via_github_app.id``: set when a GitHub App (possibly Odin itself) posted it.
+    via_app_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -33,6 +40,15 @@ class IssueSnapshot:
     comments: list[IssueComment] = field(default_factory=list)
 
 
+def _app_id(obj: dict[str, Any]) -> int | None:
+    app_id = (obj.get("performed_via_github_app") or {}).get("id")
+    return app_id if isinstance(app_id, int) and not isinstance(app_id, bool) else None
+
+
+def _effective_port(url: httpx.URL) -> int | None:
+    return url.port if url.port is not None else {"https": 443, "http": 80}.get(url.scheme)
+
+
 class GitHubGateway(Protocol):
     async def get_issue_snapshot(self, repo_full_name: str, number: int) -> IssueSnapshot: ...
 
@@ -41,36 +57,101 @@ class GitHubGateway(Protocol):
         ...
 
 
+class InstallationTokenAuth(httpx.Auth):
+    """Adds ``Authorization: Bearer <installation token>``; on a 401, refreshes once and retries."""
+
+    def __init__(self, auth: GitHubAppAuth, installation_id: int) -> None:
+        self._auth = auth
+        self._installation_id = installation_id
+
+    def __repr__(self) -> str:
+        return f"InstallationTokenAuth(installation_id={self._installation_id})"
+
+    async def async_auth_flow(self, request: httpx.Request) -> AsyncGenerator[httpx.Request, httpx.Response]:
+        token = await self._auth.installation_token(self._installation_id)
+        request.headers["Authorization"] = f"Bearer {token}"
+        response = yield request
+        if response.status_code == 401:
+            # Token revoked or expired early: drop it (only if no one has refreshed it meanwhile),
+            # mint a fresh one, retry exactly once.
+            self._auth.invalidate(self._installation_id, token)
+            token = await self._auth.installation_token(self._installation_id)
+            request.headers["Authorization"] = f"Bearer {token}"
+            yield request
+
+
 class GitHubClient:
-    def __init__(self, token: str, api_url: str = "https://api.github.com") -> None:
-        self._http = httpx.AsyncClient(
-            base_url=api_url,
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Accept": "application/vnd.github+json",
-                "X-GitHub-Api-Version": "2022-11-28",
-            },
-            timeout=30.0,
-        )
+    """REST client acting as the GitHub App installation ``installation_id`` (ADR-0010)."""
+
+    def __init__(
+        self,
+        auth: GitHubAppAuth,
+        installation_id: int,
+        api_url: str = "https://api.github.com",
+        http: httpx.AsyncClient | None = None,
+    ) -> None:
+        self._api_url = api_url.rstrip("/")
+        base = httpx.URL(self._api_url)
+        self._origin = (base.scheme, base.host, _effective_port(base))
+        self._base_path = base.path.rstrip("/")
+        self._token_auth = InstallationTokenAuth(auth, installation_id)
+        self._owns_http = http is None
+        self._http = http if http is not None else httpx.AsyncClient(timeout=30.0)
+
+    def __repr__(self) -> str:
+        return f"GitHubClient(api_url={self._api_url!r}, auth={self._token_auth!r})"
 
     async def aclose(self) -> None:
-        await self._http.aclose()
+        if self._owns_http:
+            await self._http.aclose()
+
+    def _url(self, path_or_url: str) -> str:
+        """Resolve to an absolute URL and refuse anything outside ``api_url``.
+
+        The installation token must never leave ``api_url``: absolute URLs (for example a
+        pagination ``Link`` header) and relative paths built from untrusted names are both checked.
+        """
+        raw = path_or_url if path_or_url.startswith(("http://", "https://")) else f"{self._api_url}{path_or_url}"
+        url = httpx.URL(raw)
+        path = url.path
+        inside = (
+            (url.scheme, url.host, _effective_port(url)) == self._origin
+            and not url.userinfo
+            and (not self._base_path or path == self._base_path or path.startswith(self._base_path + "/"))
+            and ".." not in path.split("/")
+        )
+        if not inside:
+            raise ValueError(f"refusing to send an authenticated GitHub request outside api_url (host {url.host!r})")
+        return raw
+
+    async def _request(
+        self, method: str, path_or_url: str, *, params: dict[str, Any] | None = None, json: Any = None
+    ) -> httpx.Response:
+        resp = await self._http.request(
+            method,
+            self._url(path_or_url),
+            params=params,
+            json=json,
+            headers=_HEADERS,
+            auth=self._token_auth,
+            follow_redirects=False,  # a redirect could carry the token elsewhere
+        )
+        resp.raise_for_status()
+        return resp
 
     async def _paginate(self, url: str) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
         next_url: str | None = url
         params: dict[str, Any] | None = {"per_page": 100}
         while next_url:
-            resp = await self._http.get(next_url, params=params)
-            resp.raise_for_status()
+            resp = await self._request("GET", next_url, params=params)
             items.extend(resp.json())
             next_url = resp.links.get("next", {}).get("url")
             params = None  # the "next" link already carries query params
         return items
 
     async def get_issue_snapshot(self, repo_full_name: str, number: int) -> IssueSnapshot:
-        resp = await self._http.get(f"/repos/{repo_full_name}/issues/{number}")
-        resp.raise_for_status()
+        resp = await self._request("GET", f"/repos/{repo_full_name}/issues/{number}")
         issue = resp.json()
         raw_comments = await self._paginate(f"/repos/{repo_full_name}/issues/{number}/comments")
         return IssueSnapshot(
@@ -89,12 +170,12 @@ class GitHubClient:
                     body=c.get("body") or "",
                     created_at=datetime.fromisoformat(c["created_at"].replace("Z", "+00:00")),
                     author_association=c.get("author_association", "NONE"),
+                    via_app_id=_app_id(c),
                 )
                 for c in raw_comments
             ],
         )
 
     async def create_issue_comment(self, repo_full_name: str, number: int, body: str) -> int:
-        resp = await self._http.post(f"/repos/{repo_full_name}/issues/{number}/comments", json={"body": body})
-        resp.raise_for_status()
+        resp = await self._request("POST", f"/repos/{repo_full_name}/issues/{number}/comments", json={"body": body})
         return int(resp.json()["id"])

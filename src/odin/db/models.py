@@ -47,6 +47,8 @@ class Repository(Base):
     max_fix_iterations: Mapped[int] = mapped_column(Integer, default=3)
     # Repo-specific QA commands, e.g. {"lint": "ruff check .", "test": "pytest"}.
     checks: Mapped[dict[str, Any]] = mapped_column(default=dict)
+    # GitHub App installation covering this repo, learned from webhook payloads (ADR-0010).
+    installation_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
