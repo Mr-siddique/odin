@@ -11,10 +11,18 @@ Decided behaviour (verified by tests/test_github_app_auth.py):
   arrives with under 5 minutes left is fetched again on the next call.
 - ``expires_at`` without a timezone is read as UTC. A missing or unparseable ``expires_at``, any
   other malformed 2xx response, a non-2xx status or a network error raises GitHubAppAuthError.
-- Concurrent callers for one installation are serialised by a per-installation lock. On success
-  they share the single exchange; after a failed exchange each waiter makes its own exchange in
-  turn (single-flight on failure + backoff: deferred to the worker chunk). The lock map is never
-  pruned; one small entry per installation is fine at our scale.
+- Concurrent callers for one installation are serialised by a per-installation lock and share a
+  single exchange, on success and on failure. When an exchange fails, every caller that was
+  already waiting for it receives the same failure (a fresh GitHubAppAuthError with the same
+  message and attributes) without a new exchange; a call that arrives after the failure was
+  delivered makes a fresh attempt. Failures are never cached beyond that, and there is no backoff
+  here: the worker backs off using ``retry_after``. The lock map is never pruned; one small entry
+  per installation is fine at our scale.
+- Errors are classified on GitHubAppAuthError: ``status_code`` (None for transport and config
+  errors), ``transient`` and ``retry_after`` seconds, by ``github.errors.classify_response`` for
+  HTTP errors (transport errors are transient with no ``retry_after``).
+- ``find_repo_installation("owner/repo")`` looks up the installation covering a repo with the
+  App JWT (``GET /repos/{owner}/{repo}/installation``); a 404 means the App is not installed.
 - ``invalidate(installation_id, token)`` drops the cached token only if it still equals ``token``,
   so staggered 401s on a revoked token cause exactly one extra exchange. Without ``token`` it
   drops unconditionally.
@@ -27,11 +35,13 @@ Decided behaviour (verified by tests/test_github_app_auth.py):
   second 401 surfaces as ``httpx.HTTPStatusError`` (its message never contains the token); the
   worker will classify errors.
 - The installation ID is recorded on ``Repository.installation_id`` from every signed,
-  non-duplicate webhook for a configured repo (only by ``intake.record_installation``, called
-  once per delivery by the webhook route), and is never cleared when a payload lacks it.
+  non-duplicate webhook for a configured repo (by ``intake.record_installation``, called once per
+  delivery by the webhook route), and is never cleared when a payload lacks it. The worker also
+  resolves and refreshes it through ``services.github_access`` (lookup when missing or stale).
 """
 
 import asyncio
+import re
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -44,6 +54,7 @@ from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
 from odin.config import Settings
+from odin.github.errors import classify_response
 
 # GitHub rejects JWTs whose lifetime exceeds 10 minutes; backdate iat to tolerate clock drift.
 _JWT_BACKDATE_SECONDS = 60
@@ -57,8 +68,47 @@ _GITHUB_HEADERS = {
 }
 
 
+# "owner/repo": one slash, GitHub's name characters only (no query, fragment or encoded bytes).
+_FULL_NAME_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+
+
 class GitHubAppAuthError(RuntimeError):
-    """Configuration, key or token-exchange failure. Messages never contain secrets."""
+    """Configuration, key, token-exchange or installation-lookup failure.
+
+    ``status_code`` is GitHub's HTTP status (None for transport and configuration errors).
+    ``transient`` says whether retrying later can succeed; ``retry_after`` is GitHub's suggested
+    wait in seconds, if it gave one. Messages never contain secrets.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        transient: bool = False,
+        retry_after: float | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.transient = transient
+        self.retry_after = retry_after
+
+    def copy(self) -> "GitHubAppAuthError":
+        """A new error with the same message and attributes (raised again for each waiter)."""
+        return GitHubAppAuthError(
+            str(self), status_code=self.status_code, transient=self.transient, retry_after=self.retry_after
+        )
+
+
+def _http_error(resp: httpx.Response, what: str, now: float) -> GitHubAppAuthError:
+    """A classified error for a non-2xx response. Only the status and ``what`` reach the message."""
+    info = classify_response(resp, now=now)
+    return GitHubAppAuthError(
+        f"{what} failed with HTTP {info.status_code}",
+        status_code=info.status_code,
+        transient=info.transient,
+        retry_after=info.retry_after,
+    )
 
 
 def _load_rsa_key(private_key_pem: str, *, source: str) -> RSAPrivateKey:
@@ -96,6 +146,10 @@ class GitHubAppAuth:
         # installation_id -> (token, expires_at as epoch seconds)
         self._tokens: dict[int, tuple[str, float]] = {}
         self._locks: dict[int, asyncio.Lock] = {}
+        # Single-flight on failure: completed exchanges per installation, and the latest failure
+        # with the generation it ended. A waiter that saw an older generation re-raises it.
+        self._generations: dict[int, int] = {}
+        self._failures: dict[int, tuple[int, GitHubAppAuthError]] = {}
 
     @classmethod
     def from_settings(cls, settings: Settings) -> "GitHubAppAuth":
@@ -116,6 +170,11 @@ class GitHubAppAuth:
             ) from None
         _load_rsa_key(pem, source=f"ODIN_GITHUB_APP_PRIVATE_KEY_PATH ({path})")
         return cls(issuer=issuer, private_key_pem=pem, api_url=settings.github_api_url)
+
+    @property
+    def api_url(self) -> str:
+        """GitHub API base URL (no trailing slash); clients built for this App use the same."""
+        return self._api_url
 
     def __repr__(self) -> str:
         cached = len(self._tokens)
@@ -155,38 +214,88 @@ class GitHubAppAuth:
         if token is not None:
             return token
         lock = self._locks.setdefault(installation_id, asyncio.Lock())
+        # Read before waiting: an exchange that completes while we wait bumps the generation.
+        seen = self._generations.get(installation_id, 0)
         async with lock:
             # Another caller may have refreshed while we waited for the lock.
             token = self._cached(installation_id)
             if token is not None:
                 return token
-            token, expires_at = await self._exchange(installation_id)
+            current = self._generations.get(installation_id, 0)
+            failure = self._failures.get(installation_id)
+            if current != seen and failure is not None and failure[0] == current:
+                # The exchange we were waiting on failed: share its failure, do not retry it.
+                raise failure[1].copy() from None
+            try:
+                token, expires_at = await self._exchange(installation_id)
+            except GitHubAppAuthError as exc:
+                current += 1
+                self._generations[installation_id] = current
+                self._failures[installation_id] = (current, exc.copy())  # copy: no traceback kept
+                raise
+            self._generations[installation_id] = current + 1
+            self._failures.pop(installation_id, None)
             self._tokens[installation_id] = (token, expires_at)
             return token
+
+    async def find_repo_installation(self, full_name: str) -> int:
+        """Return the ID of the App installation covering ``owner/repo`` (App JWT auth).
+
+        Raises ValueError for anything but a plain ``owner/repo``, and GitHubAppAuthError
+        (classified; 404 = the App is not installed on the repo) when the lookup fails.
+        """
+        if (
+            not _FULL_NAME_RE.fullmatch(full_name)
+            or ".." in full_name
+            or any(part == "." for part in full_name.split("/"))
+        ):
+            raise ValueError("repository must be a plain 'owner/repo' name")
+        what = f"installation lookup for {full_name}"
+        url = f"{self._api_url}/repos/{full_name}/installation"
+        headers = {**_GITHUB_HEADERS, "Authorization": f"Bearer {self.app_jwt()}"}
+        try:
+            resp = await self._http.get(url, headers=headers, follow_redirects=False)
+        except httpx.HTTPError as exc:
+            raise GitHubAppAuthError(f"{what} failed: {type(exc).__name__}", transient=True) from None
+        if resp.status_code == 404:
+            raise GitHubAppAuthError(
+                f"{what} failed with HTTP 404: the GitHub App is not installed on this repository",
+                status_code=404,
+            )
+        if not resp.is_success:
+            raise _http_error(resp, what, self._clock())
+        try:
+            installation_id = resp.json()["id"]
+        except (ValueError, KeyError, TypeError):
+            raise GitHubAppAuthError(f"{what} response is malformed", status_code=resp.status_code) from None
+        if not isinstance(installation_id, int) or isinstance(installation_id, bool) or installation_id <= 0:
+            raise GitHubAppAuthError(f"{what} response has no valid installation id", status_code=resp.status_code)
+        return installation_id
 
     async def _exchange(self, installation_id: int) -> tuple[str, float]:
         url = f"{self._api_url}/app/installations/{installation_id}/access_tokens"
         headers = {**_GITHUB_HEADERS, "Authorization": f"Bearer {self.app_jwt()}"}
+        what = f"installation token request for installation {installation_id}"
         try:
             resp = await self._http.post(url, headers=headers)
         except httpx.HTTPError as exc:
-            raise GitHubAppAuthError(
-                f"installation token request for installation {installation_id} failed: {type(exc).__name__}"
-            ) from None
+            raise GitHubAppAuthError(f"{what} failed: {type(exc).__name__}", transient=True) from None
         if not resp.is_success:
-            raise GitHubAppAuthError(
-                f"installation token request for installation {installation_id} failed with HTTP {resp.status_code}"
-            )
+            raise _http_error(resp, what, self._clock())
         try:
             data = resp.json()
             token = data["token"]
             expires_at = datetime.fromisoformat(str(data["expires_at"]).replace("Z", "+00:00"))
         except (ValueError, KeyError, TypeError):
             raise GitHubAppAuthError(
-                f"installation token response for installation {installation_id} is malformed"
+                f"installation token response for installation {installation_id} is malformed",
+                status_code=resp.status_code,
             ) from None
         if not isinstance(token, str) or not token:
-            raise GitHubAppAuthError(f"installation token response for installation {installation_id} has no token")
+            raise GitHubAppAuthError(
+                f"installation token response for installation {installation_id} has no token",
+                status_code=resp.status_code,
+            )
         if expires_at.tzinfo is None:
             expires_at = expires_at.replace(tzinfo=UTC)  # GitHub timestamps are always UTC
         return token, expires_at.timestamp()

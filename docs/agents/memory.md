@@ -14,14 +14,18 @@ _Last updated: 2026-12-02_
 - Context-validation step: posts focused clarifications, suppresses identical repeats and re-evaluates the full history after a reply. Spec scenarios B, C and D are covered by tests.
 - DB models for tasks, transitions, events, clarifications, approvals, findings and webhook deliveries, plus Alembic migration `0001`.
 - Dashboard read API under `/api` (bearer token).
-- GitHub App auth (ADR-0010): `github/app_auth.py` signs RS256 App JWTs and caches installation tokens per installation (refresh with <5 min left, one request per installation under concurrency). `GitHubClient(auth, installation_id)` sends the installation token and retries once on 401. `Repository.installation_id` (migration `0002`) is learned from each webhook's `installation.id`; `intake.record_installation` is its only writer, called once per delivery by the route. `GitHubClient` refuses any URL outside `api_url` (scheme/host/port, path boundary, no userinfo, no redirects), so the token never leaves GitHub. A 401 invalidates the cached token only if it is still the token that failed. Odin's own comments are detected by `performed_via_github_app.id == ODIN_GITHUB_APP_ID`, the bot login, or `CLARIFICATION_MARKER` (`orchestrator/comments.is_odin_authored`). `ODIN_GITHUB_TOKEN` is gone.
+- GitHub App auth (ADR-0010): `github/app_auth.py` signs RS256 App JWTs and caches installation tokens per installation (refresh with <5 min left, one request per installation under concurrency). `GitHubClient(auth, installation_id)` sends the installation token and retries once on 401. `Repository.installation_id` (migration `0002`) is learned from each webhook's `installation.id`; `intake.record_installation` writes it once per delivery; `services/github_access.client_for` treats it as a cache (looks it up via `GET /repos/{o}/{r}/installation` when missing, re-resolves once on a 404 token exchange). `GitHubAppAuthError` carries `status_code`, `transient` and `retry_after` (rate-limit reset only used on rate-limit responses); waiters on a failed token exchange share the failure (generation counter). `GitHubClient` refuses any URL outside `api_url` (scheme/host/port, path boundary, no userinfo, no redirects), so the token never leaves GitHub. A 401 invalidates the cached token only if it is still the token that failed. Odin's own comments are detected by `performed_via_github_app.id == ODIN_GITHUB_APP_ID`, the bot login, or `CLARIFICATION_MARKER` (`orchestrator/comments.is_odin_authored`). `ODIN_GITHUB_TOKEN` is gone.
 
 **Not built yet** (rough order)
 1. **Worker / job runner** that picks up tasks in actionable states (`VALIDATING_CONTEXT`, `READY_TO_START`, `FIXING`, …) and runs the orchestrator steps. Intended design: DB-as-queue with `SELECT … FOR UPDATE SKIP LOCKED` (see ADR-0003).
-   Carried over from the chunk 1 review (must land with the worker):
-   - Treat `Repository.installation_id` as a cache: if it is missing or the token exchange returns 404, look it up via `GET /repos/{owner}/{repo}/installation` (App JWT), store it, and move the task to `BLOCKED` if that fails.
-   - Token exchange single-flight on failure, plus backoff (today each waiter retries in turn after a failed exchange), and 403/429 rate-limit backoff.
-   - Give `GitHubAppAuthError` `status_code` / `transient` so the worker can tell retryable from fatal errors.
+   Built for it in chunk 3a: `services/github_access.client_for` and classified auth errors. The worker must map `transient` errors to backoff (honouring `retry_after`) and non-transient ones (e.g. 404 = App not installed) to `BLOCKED`.
+   Worker design rules from the chunk 3a review:
+   - A 401 from the token exchange or lookup (App JWT rejected: wrong issuer, revoked key, clock skew) and config errors (`status_code is None and not transient`) are **App-wide**: alert loudly and pause, don't BLOCK each task one by one.
+   - Classify errors from normal REST calls with `github/errors.classify_response(exc.response, now=...)`; `GitHubClient` still raises `httpx.HTTPStatusError`.
+   - Cap `retry_after` (e.g. 1 hour) before scheduling a retry.
+   - Call `client_for` in a short transaction and commit before long agent work: its flush updates the `repositories` row and holds that lock until commit. Share one `httpx.AsyncClient` per worker process.
+   - Concurrent `client_for` calls on a stale id each do their own lookup (a few extra GETs). This is acceptable.
+   - `find_repo_installation` raises `ValueError` (not `GitHubAppAuthError`) for a malformed `full_name`; treat it as permanent.
 1a. **Reminder job**: periodically run `due_reminder_tasks` and `send_reminder_if_due` (ADR-0008).
 2. **Concrete `ContextValidator`** (LLM-backed). Only the Protocol exists.
 3. **Isolated workspace**: clone the target repo into a sandbox (container) per task, with no host credentials (G6).
@@ -63,6 +67,7 @@ _Last updated: 2026-12-02_
 
 ## Session log
 
+- 2026-12-02: Chunk 3a (GitHub access for the worker: error classification, single-flight on failure, installation-id lookup) built with dev, QA and a fresh senior reviewer. ADR-0011.
 - 2026-12-02: Chunk 2 (`/odin` trigger) built with dev, QA and two senior-review rounds. Owner decisions: insiders only start work; re-trigger resumes BLOCKED, ignores PR_CREATED. Review fixes: savepoint race handling, a GitHub-accurate parser made linear-time (a crafted comment took 7.4 s), template-applied labels from outsiders ignored.
 - 2026-12-02: Chunk 1 (GitHub App auth) built under the multi-agent protocol (dev, QA, senior review, fix round). Review findings 1, 2, 4, 7, 8 fixed; 3, 5, 6 deferred to the worker chunk (see Not built #1).
 - 2026-12-02: GitHub App `super-coder-odin` created and installed; private sandbox repo `Mr-siddique/odin-sandbox` (with `agent` label) created; local Postgres running via Docker.

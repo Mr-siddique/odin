@@ -81,7 +81,13 @@ class InstallationTokenAuth(httpx.Auth):
 
 
 class GitHubClient:
-    """REST client acting as the GitHub App installation ``installation_id`` (ADR-0010)."""
+    """REST client acting as the GitHub App installation ``installation_id`` (ADR-0010).
+
+    Without an injected ``http`` it owns a connection pool: use it as ``async with`` (or call
+    ``aclose()``). To avoid a pool per client, inject one shared ``httpx.AsyncClient``, which
+    ``aclose()`` leaves open. Failed requests raise ``httpx.HTTPStatusError``; classify them with
+    ``github.errors.classify_response(exc.response, now=...)``.
+    """
 
     def __init__(
         self,
@@ -102,8 +108,15 @@ class GitHubClient:
         return f"GitHubClient(api_url={self._api_url!r}, auth={self._token_auth!r})"
 
     async def aclose(self) -> None:
+        """Close the HTTP client if this instance created it; an injected one stays open."""
         if self._owns_http:
             await self._http.aclose()
+
+    async def __aenter__(self) -> "GitHubClient":
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        await self.aclose()
 
     def _url(self, path_or_url: str) -> str:
         """Resolve to an absolute URL and refuse anything outside ``api_url``.

@@ -63,9 +63,9 @@ async def record_installation(
 
     Called by the webhook route for every signed, non-duplicate delivery, whatever the event, so
     events no handler acts on (or that a handler skips, such as Odin's own comments) still keep
-    the ID current. This is the only writer of ``Repository.installation_id``. Returns the
-    configured repo (or None) for the route to hand to the event handler. ``handled=False`` logs
-    an unconfigured repo at debug level.
+    the ID current. Besides ``services.github_access`` (lookup when missing or stale), this is the
+    only writer of ``Repository.installation_id``. Returns the configured repo (or None) for the
+    route to hand to the event handler. ``handled=False`` logs an unconfigured repo at debug level.
     """
     repo = await _configured_repo(session, payload, log_level="info" if handled else "debug")
     if repo is not None:
