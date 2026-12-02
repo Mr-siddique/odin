@@ -1,0 +1,18 @@
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: odin
+      POSTGRES_PASSWORD: odin
+      POSTGRES_DB: odin
+    ports:
+      - "5432:5432"
+    volumes:
+      - odin-pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U odin"]
+      interval: 5s
+      retries: 10
+
+volumes:
+  odin-pg:

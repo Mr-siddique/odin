@@ -1,0 +1,44 @@
+"""The only sanctioned way to change task state or write audit history."""
+
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from odin.db.models import Task, TaskEvent, TaskTransition
+from odin.domain.states import ACTIVE_STATES, TaskState, ensure_transition
+
+
+async def transition(
+    session: AsyncSession, task: Task, to_state: TaskState, reason: str, actor: str = "system"
+) -> None:
+    """Validate and apply a state transition, recording it. Caller commits."""
+    ensure_transition(task.state, to_state)
+    session.add(TaskTransition(task_id=task.id, from_state=task.state, to_state=to_state, reason=reason, actor=actor))
+    if task.state is TaskState.WAITING_FOR_CONTEXT:
+        # Reminders only exist while waiting; re-entering WAITING schedules a fresh series.
+        task.next_reminder_at = None
+    task.state = to_state
+
+
+def record_event(session: AsyncSession, task: Task, kind: str, payload: dict[str, Any] | None = None) -> None:
+    session.add(TaskEvent(task_id=task.id, kind=kind, payload=payload or {}))
+
+
+async def find_active_task(session: AsyncSession, repository_id: int, issue_number: int) -> Task | None:
+    stmt = select(Task).where(
+        Task.repository_id == repository_id,
+        Task.issue_number == issue_number,
+        Task.state.in_(ACTIVE_STATES),
+    )
+    return (await session.execute(stmt)).scalar_one_or_none()
+
+
+async def is_superseded(session: AsyncSession, task_id: int, expected_version: int) -> bool:
+    """True if the task changed since a worker claimed it (e.g. the issue was edited mid-run).
+
+    Workers call this between agent steps and inside long-running agent loops, and abandon the
+    step when it returns True (ADR-0006). Reads the committed row, bypassing the identity map.
+    """
+    current = (await session.execute(select(Task.version).where(Task.id == task_id))).scalar_one_or_none()
+    return current != expected_version

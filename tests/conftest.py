@@ -1,0 +1,143 @@
+import hashlib
+import hmac
+import json
+from collections.abc import AsyncIterator
+from datetime import UTC, datetime
+from typing import Any
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+from pydantic import SecretStr
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import StaticPool
+
+from odin.config import Settings
+from odin.db.models import Base, Repository
+from odin.github.client import IssueComment, IssueSnapshot
+from odin.main import create_app
+
+WEBHOOK_SECRET = "test-secret"
+API_TOKEN = "test-token"
+
+
+@pytest.fixture
+def settings() -> Settings:
+    return Settings(
+        database_url="sqlite+aiosqlite://",
+        github_webhook_secret=SecretStr(WEBHOOK_SECRET),
+        api_token=SecretStr(API_TOKEN),
+        github_bot_login="odin-bot",
+    )
+
+
+@pytest.fixture
+async def sessionmaker() -> AsyncIterator[async_sessionmaker[AsyncSession]]:
+    engine = create_async_engine("sqlite+aiosqlite://", poolclass=StaticPool)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    yield async_sessionmaker(engine, expire_on_commit=False)
+    await engine.dispose()
+
+
+@pytest.fixture
+async def session(sessionmaker: async_sessionmaker[AsyncSession]) -> AsyncIterator[AsyncSession]:
+    async with sessionmaker() as s:
+        yield s
+
+
+@pytest.fixture
+async def repo(session: AsyncSession) -> Repository:
+    r = Repository(full_name="acme/shop", trigger_label="agent")
+    session.add(r)
+    await session.commit()
+    return r
+
+
+@pytest.fixture
+async def client(settings: Settings, sessionmaker: async_sessionmaker[AsyncSession]) -> AsyncIterator[AsyncClient]:
+    app = create_app(settings=settings, sessionmaker=sessionmaker)
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+            yield c
+
+
+def sign(body: bytes) -> str:
+    return "sha256=" + hmac.new(WEBHOOK_SECRET.encode(), body, hashlib.sha256).hexdigest()
+
+
+async def send_webhook(client: AsyncClient, event: str, payload: dict[str, Any], delivery: str) -> Any:
+    body = json.dumps(payload).encode()
+    return await client.post(
+        "/webhooks/github",
+        content=body,
+        headers={
+            "X-GitHub-Event": event,
+            "X-GitHub-Delivery": delivery,
+            "X-Hub-Signature-256": sign(body),
+            "Content-Type": "application/json",
+        },
+    )
+
+
+ISSUE_AUTHOR = "alice"
+
+
+def issue_payload(
+    action: str, number: int = 7, label: str | None = "agent", sender: str = ISSUE_AUTHOR
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "action": action,
+        "repository": {"full_name": "acme/shop"},
+        "sender": {"login": sender, "type": "User"},
+        "issue": {
+            "number": number,
+            "title": "Fix the cart",
+            "state": "open",
+            "html_url": "https://gh/acme/shop/issues/7",
+            "user": {"login": ISSUE_AUTHOR},
+        },
+    }
+    if label is not None:
+        payload["label"] = {"name": label}
+    if action == "edited":
+        payload["changes"] = {"body": {"from": "old"}}
+    return payload
+
+
+def comment_payload(
+    body: str, sender: str = ISSUE_AUTHOR, association: str = "NONE", number: int = 7, comment_id: int = 99
+) -> dict[str, Any]:
+    return {
+        "action": "created",
+        "repository": {"full_name": "acme/shop"},
+        "sender": {"login": sender, "type": "User"},
+        "issue": {"number": number, "title": "Fix the cart", "state": "open", "user": {"login": ISSUE_AUTHOR}},
+        "comment": {"id": comment_id, "body": body, "user": {"login": sender}, "author_association": association},
+    }
+
+
+class FakeGitHub:
+    def __init__(self, body: str = "Fix the cart issue.") -> None:
+        self.body = body
+        self.comments: list[IssueComment] = []
+        self.posted: list[str] = []
+
+    async def get_issue_snapshot(self, repo_full_name: str, number: int) -> IssueSnapshot:
+        return IssueSnapshot(
+            repo_full_name=repo_full_name,
+            number=number,
+            title="Fix the cart",
+            body=self.body,
+            author=ISSUE_AUTHOR,
+            labels=["agent"],
+            url="https://gh/x",
+            comments=list(self.comments),
+        )
+
+    async def create_issue_comment(self, repo_full_name: str, number: int, body: str) -> int:
+        self.posted.append(body)
+        self.comments.append(IssueComment(1000 + len(self.posted), "odin-bot", True, body, datetime.now(UTC), "NONE"))
+        return 1000 + len(self.posted)
+
+    def add_comment(self, author: str, body: str, association: str = "NONE") -> None:
+        self.comments.append(IssueComment(len(self.comments) + 1, author, False, body, datetime.now(UTC), association))

@@ -1,0 +1,145 @@
+"""Read API backing the dashboard (spec §14) plus repository configuration."""
+
+from datetime import datetime
+from typing import Annotated, Any
+
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, ConfigDict
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from odin.api.deps import require_api_token
+from odin.db.models import Approval, Clarification, Finding, Repository, Task, TaskEvent
+from odin.db.session import get_session
+from odin.domain.states import ACTIVE_STATES, TaskState
+
+router = APIRouter(dependencies=[Depends(require_api_token)], tags=["dashboard"])
+Session = Annotated[AsyncSession, Depends(get_session)]
+
+
+class RepositoryIn(BaseModel):
+    full_name: str
+    trigger_label: str = "agent"
+    default_branch: str = "main"
+    max_fix_iterations: int = 3
+    checks: dict[str, Any] = {}
+
+
+class RepositoryOut(RepositoryIn):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    enabled: bool
+
+
+class TaskSummary(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    repository_id: int
+    issue_number: int
+    issue_title: str
+    issue_url: str
+    state: TaskState
+    fix_iterations: int
+    head_sha: str | None
+    pr_url: str | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class TransitionOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    from_state: TaskState | None
+    to_state: TaskState
+    reason: str
+    actor: str
+    created_at: datetime
+
+
+class TaskDetail(TaskSummary):
+    validated_requirements: dict[str, Any] | None
+    transitions: list[TransitionOut]
+    events: list[dict[str, Any]]
+    clarifications: list[dict[str, Any]]
+    approvals: list[dict[str, Any]]
+    findings: list[dict[str, Any]]
+
+
+@router.post("/repositories", response_model=RepositoryOut, status_code=201)
+async def create_repository(body: RepositoryIn, session: Session) -> Repository:
+    repo = Repository(**body.model_dump())
+    session.add(repo)
+    await session.commit()
+    return repo
+
+
+@router.get("/repositories", response_model=list[RepositoryOut])
+async def list_repositories(session: Session) -> list[Repository]:
+    return list((await session.execute(select(Repository).order_by(Repository.id))).scalars())
+
+
+@router.get("/repositories/{repo_id}/overview")
+async def repository_overview(repo_id: int, session: Session) -> dict[str, Any]:
+    rows = await session.execute(
+        select(Task.state, func.count()).where(Task.repository_id == repo_id).group_by(Task.state)
+    )
+    by_state = {state.value: n for state, n in rows.all()}
+    return {
+        "repository_id": repo_id,
+        "total": sum(by_state.values()),
+        "waiting_for_context": by_state.get(TaskState.WAITING_FOR_CONTEXT, 0),
+        "executing": sum(n for s, n in by_state.items() if TaskState(s) in ACTIVE_STATES)
+        - by_state.get(TaskState.WAITING_FOR_CONTEXT, 0),
+        "prs_created": by_state.get(TaskState.PR_CREATED, 0),
+        "failed": by_state.get(TaskState.FAILED, 0),
+        "blocked": by_state.get(TaskState.BLOCKED, 0),
+        "by_state": by_state,
+    }
+
+
+@router.get("/tasks", response_model=list[TaskSummary])
+async def list_tasks(
+    session: Session, state: TaskState | None = None, repository_id: int | None = None, limit: int = 100
+) -> list[Task]:
+    stmt = select(Task).order_by(Task.id.desc()).limit(min(limit, 500))
+    if state:
+        stmt = stmt.where(Task.state == state)
+    if repository_id:
+        stmt = stmt.where(Task.repository_id == repository_id)
+    return list((await session.execute(stmt)).scalars())
+
+
+def _rows(objs: Any, *fields: str) -> list[dict[str, Any]]:
+    return [{f: getattr(o, f) for f in fields} for o in objs]
+
+
+@router.get("/tasks/{task_id}", response_model=TaskDetail)
+async def get_task(task_id: int, session: Session) -> dict[str, Any]:
+    task = await session.get(Task, task_id)
+    if task is None:
+        raise HTTPException(status_code=404)
+
+    async def all_for(model: Any) -> Any:
+        return (await session.execute(select(model).where(model.task_id == task_id).order_by(model.id))).scalars()
+
+    return {
+        **TaskSummary.model_validate(task).model_dump(),
+        "validated_requirements": task.validated_requirements,
+        "transitions": task.transitions,
+        "events": _rows(await all_for(TaskEvent), "kind", "payload", "created_at"),
+        "clarifications": _rows(await all_for(Clarification), "github_comment_id", "body", "created_at"),
+        "approvals": _rows(
+            await all_for(Approval), "id", "kind", "commit_sha", "approved", "iteration", "report", "created_at"
+        ),
+        "findings": _rows(
+            await all_for(Finding),
+            "approval_id",
+            "severity",
+            "file",
+            "line",
+            "description",
+            "rationale",
+            "suggestion",
+            "blocking",
+            "resolved_in_sha",
+        ),
+    }

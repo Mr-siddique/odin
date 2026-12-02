@@ -1,0 +1,61 @@
+# Odin — agent entry point
+
+Odin turns labelled GitHub issues into reviewed pull requests:
+**Issue → Context validation → Implement → QA → Independent review → Fix loop → PR**.
+The product spec is [project.md](project.md). This file is the router; read only what your task needs.
+
+## Before you start (every session)
+
+1. Read [docs/agents/memory.md](docs/agents/memory.md) for the current state, known gaps and open questions.
+2. Read [docs/agents/guardrails.md](docs/agents/guardrails.md). These invariants are non-negotiable.
+3. Use the routing table below to find the files and decisions relevant to your task.
+
+## Routing table
+
+| If you are working on… | Read first | Code lives in | Tests |
+|---|---|---|---|
+| Task states / lifecycle | guardrails G1, [ADR-0002](docs/agents/decisions/0002-state-machine.md) | `src/odin/domain/states.py`, `src/odin/services/tasks.py` | `tests/test_domain.py` |
+| PR creation, approvals, SHAs | guardrails G2, [ADR-0005](docs/agents/decisions/0005-same-sha-pr-gate.md) | `src/odin/domain/gates.py` | `tests/test_domain.py` |
+| Webhooks, intake, dedup | guardrails G3/G4, [ADR-0003](docs/agents/decisions/0003-idempotent-intake.md) | `src/odin/api/webhooks.py`, `src/odin/services/intake.py` | `tests/test_intake_and_context.py` |
+| Context validation / clarifications | spec §4, guardrails G5, [ADR-0007](docs/agents/decisions/0007-trusted-commenters.md) | `src/odin/orchestrator/context.py`, `src/odin/domain/trust.py` | `tests/test_intake_and_context.py` |
+| Reminders / waiting for context | [ADR-0008](docs/agents/decisions/0008-clarification-reminders.md) | `src/odin/orchestrator/reminders.py` | `tests/test_reminders.py` |
+| Issue edited mid-run, worker interruption | guardrails G8, [ADR-0006](docs/agents/decisions/0006-mid-run-issue-edits.md) | `src/odin/services/intake.py`, `services/tasks.is_superseded` | `tests/test_intake_and_context.py` |
+| Agent roles (dev / QA / reviewer) | [ADR-0004](docs/agents/decisions/0004-agent-protocols.md) | `src/odin/agents/protocols.py` | — |
+| GitHub API calls | guardrails G4 | `src/odin/github/` | fakes in `tests/conftest.py` |
+| DB schema | "Schema changes" below | `src/odin/db/models.py`, `migrations/` | — |
+| Dashboard API | spec §14 | `src/odin/api/tasks.py` | `tests/test_intake_and_context.py` |
+| Config / secrets | guardrails G6 | `src/odin/config.py`, `.env.example` | — |
+
+## Commands
+
+```bash
+uv sync                                    # install
+uv run pytest -q                           # tests (SQLite in-memory, no services needed)
+uv run ruff check . && uv run ruff format . && uv run mypy src   # lint, format, types (strict)
+docker compose up -d postgres              # local Postgres
+uv run alembic upgrade head                # apply migrations
+uv run odin                                # API on :8000 (docs at /docs)
+```
+
+## Definition of done
+
+- `ruff check`, `ruff format --check`, `mypy src` and `pytest` are all green.
+- New behaviour has a test. Spec acceptance scenarios (§16) get a named test.
+- Schema changes ship with a migration that passes `alembic check`.
+- [memory.md](docs/agents/memory.md) is updated if you changed what is built, found a gotcha, or resolved or raised an open question.
+- A non-obvious design choice gets a decision record in [docs/agents/decisions/](docs/agents/decisions/).
+
+## Conventions
+
+- Python 3.12, async everywhere, SQLAlchemy 2.0 typed models, Pydantic v2 for agent I/O.
+- Domain logic (`odin/domain`) is pure: no I/O, no DB, no imports from `api`/`services`.
+- Services and orchestrator steps take an `AsyncSession` and **do not commit**; the caller (route handler or worker) owns the transaction.
+- External systems sit behind a `Protocol` (`GitHubGateway`, agent roles). Tests use fakes, never the network.
+- Every task state change goes through `services.tasks.transition`. Every agent action leaves a `TaskEvent`.
+
+## Schema changes
+
+1. Edit `src/odin/db/models.py`.
+2. `uv run alembic revision --autogenerate -m "<what>"` (against Postgres where possible).
+3. Review the generated file by hand, especially partial indexes and enums.
+4. `uv run alembic upgrade head && uv run alembic check`.
