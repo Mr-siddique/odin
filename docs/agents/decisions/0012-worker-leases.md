@@ -4,7 +4,7 @@
 - Date: 2026-12-02
 
 ## Context
-Orchestrator steps (context validation now; implement, QA, review, fix later) make slow network calls: LLMs and GitHub. They must not hold a row lock while doing so. (The step's session does stay idle in a transaction during the step; that holds no conflicting locks, but managed Postgres must not set an `idle_in_transaction_session_timeout` shorter than the longest step.) Webhooks must still be able to change a task mid-step, and the step must then stop and drop its result (G8, ADR-0006). Several worker processes may run at once.
+Orchestrator steps (context validation now; implement, QA, review, fix later) make slow network calls: LLMs and GitHub. They must not hold a row lock while doing so. (Since chunk 5 review F1 the step's session also holds no open transaction during slow work: the runner commits its read before calling the step, and the step touches the DB only after its slow calls. Only the final writes run in a transaction.) Webhooks must still be able to change a task mid-step, and the step must then stop and drop its result (G8, ADR-0006). Several worker processes may run at once.
 
 ## Decision
 
@@ -31,7 +31,7 @@ There is an index for the claim query.
 ### Run one step
 `run_claimed(sessionmaker, claim, steps, deps, now)`:
 1. **GitHub client.** Resolve it in a short separate transaction (`client_for`, then commit; ADR-0011 / memory: don't hold the `repositories` row lock during long work). Skip this if the step doesn't need GitHub.
-2. **Run the step** in a fresh session. Load the task. If `version != claim.version` or the state changed, the task is superseded: release the lease and stop. Otherwise call the step function registered for that state, then commit. The step makes its own ORM changes and transitions and never commits.
+2. **Run the step** in a fresh session. Load the task. If `version != claim.version` or the state changed, the task is superseded: release the lease and stop. Otherwise **commit that read** (the session uses `expire_on_commit=False` regardless of the sessionmaker, so the task and its eagerly loaded repository stay usable without lazy loads) and call the step function registered for that state; its first statement autobegins the transaction the worker then commits. The step makes its own ORM changes and transitions and never commits. Ending the read is safe: the ORM flush is version-checked and the release is guarded by owner AND version. A step raises `services.tasks.TaskSuperseded` (public, so orchestrator steps need not import the worker) to drop its result; it maps to SUPERSEDED like `StaleDataError`.
 3. **Heartbeat.** While the step runs, a heartbeat every `lease_seconds / 3`:
    - renews the lease (a Core UPDATE guarded by `lease_owner = worker_id`);
    - checks `is_superseded(task_id, claim.version)`. If the task is superseded, it **cancels** the step coroutine. This is cooperative interruption, and it saves LLM cost.
@@ -42,9 +42,9 @@ There is an index for the claim query.
 |---|---|
 | Step succeeded and commit succeeded | `attempts=0`, `not_before=null`, `last_error=null`; lease released in the same transaction |
 | `StaleDataError` at commit, or cancelled because superseded | Roll back the step's changes; event `worker.superseded`; attempts unchanged; release |
-| Transient error (`GitHubAppAuthError.transient`, `classify_response(...).transient` for `httpx.HTTPStatusError`, `httpx.TransportError`, or any unexpected exception) | `attempts += 1`; `not_before = now + min(cap, max(retry_after or 0, base * 2**(attempts-1)))`; `last_error`; event `step.retry`. If `attempts >= max_attempts`, transition to `FAILED` with event `step.failed` |
-| Permanent per-task error (non-transient GitHub error other than 401; a `ValueError` from `find_repo_installation`) | Transition to `BLOCKED` with the reason; event `step.blocked` |
-| App-wide error (a `GitHubAppAuthError` with status 401, or a non-transient error with `status_code is None`) | Task state unchanged; `not_before = now + app_pause`; log `worker.app_auth_failed` at **critical** level; return a signal so the process loop pauses claiming for `app_pause` |
+| Transient error (`AgentError` with `kind="transient"`, ADR-0013; `GitHubAppAuthError.transient`, `classify_response(...).transient` for `httpx.HTTPStatusError`, `httpx.TransportError`, or any unexpected exception) | `attempts += 1`; `not_before = now + min(cap, max(retry_after or 0, base * 2**(attempts-1)))`; `last_error`; event `step.retry`. If `attempts >= max_attempts`, transition to `FAILED` with event `step.failed` |
+| Permanent per-task error (non-transient GitHub error other than 401; a `ValueError` from `find_repo_installation`; an `AgentError` with `kind="permanent"`, ADR-0013) | Transition to `BLOCKED` with the reason; event `step.blocked` |
+| App-wide error (a `GitHubAppAuthError` with status 401, or a non-transient error with `status_code is None`; an `AgentError` with `kind="app"`: Anthropic 401/402/403/404/spend cap, ADR-0013) | Task state unchanged; `not_before = now + app_pause`; log `worker.app_auth_failed` at **critical** level; return a signal so the process loop pauses claiming for `app_pause` |
 
 - `last_error` and event payloads hold the exception type plus a message truncated to 500 characters. Exceptions from our GitHub layer never contain secrets.
 - A 401 `httpx.HTTPStatusError` from a normal REST call is **transient**: the client has already refreshed the token and retried once, so the problem is the installation, not the task. `max_attempts` bounds it.
@@ -55,9 +55,9 @@ There is an index for the claim query.
 - These columns are ORM fields, so writing them bumps `version`. That is fine: the failure-recording transaction loads the task fresh.
 
 ### Steps
-A registry maps `TaskState` to an async callable `(session, task, ctx) -> None`. `ctx` carries the GitHub client (or None), settings, the clock and the injected agents. Chunk 3b registers `VALIDATING_CONTEXT → run_context_validation` with an injected `ContextValidator`. The concrete validator arrives in chunk 5. Unregistered states are never claimed.
+A registry maps `TaskState` to an async callable `(session, task, ctx) -> None`. `ctx` carries the GitHub client (or None), settings, the clock and the injected agents. Chunk 3b registers `VALIDATING_CONTEXT → run_context_validation` with an injected `ContextValidator`. The concrete validator is `ClaudeContextValidator` (chunk 5, ADR-0013); while a step runs, the runner installs a usage sink that writes `agent.usage` events in their own transactions. Unregistered states are never claimed.
 
-**Rule for step authors:** a step must not flush a change to its `tasks` row and then await slow work (LLM, git, GitHub). On Postgres that holds the row lock, which blocks webhooks and the lease heartbeat, so the lease can expire. Do slow work first and change the task at the end. `run_context_validation` follows this rule.
+**Rule for step authors:** do slow work (LLM, git, GitHub reads) first and touch the database at the end. Any statement before slow work opens a transaction that idles across it (on managed Postgres, `idle_in_transaction_session_timeout` or PgBouncer transaction pooling can kill it, and the billed call is repeated on retry). Worse, a flushed change to the `tasks` row holds the row lock, which blocks webhooks and the lease heartbeat, so the lease can expire. Before an external write that must not happen for stale context (a GitHub comment), call `services.tasks.ensure_not_superseded(session, task.id, version_at_start)`: the heartbeat only notices supersession every `lease/3`. `run_context_validation` follows both rules.
 
 ### Settings (`ODIN_WORKER_*`)
 | Setting | Default |
@@ -83,7 +83,7 @@ A registry maps `TaskState` to an async callable `(session, task, ctx) -> None`.
 ### Process loop and CLI (chunk 3c)
 - `odin-worker` (`worker/cli.py:main`) builds per process: settings, logging (same `configure_logging` as the API), engine and sessionmaker, **one** shared `httpx.AsyncClient` (passed to `GitHubAppAuth.from_settings(..., http=)` and to `app_github_resolver`), and `WorkerDeps`. Worker id: `hostname:pid:random`.
 - **Fail fast** (exit code 2): the GitHub App is not configured (no issuer or unreadable/invalid key; the message names the setting, never key material), or the clock check fails (below).
-- **Only steps whose dependencies exist are registered** (`worker_steps`). No `ContextValidator` yet → `VALIDATING_CONTEXT` is not registered (warning `worker.step_disabled` at startup). Otherwise every such task would raise `WorkerConfigError` → APP_PAUSED and stall the whole worker, reminders included. Those tasks simply wait until a worker with a validator runs.
+- **Only steps whose dependencies exist are registered** (`worker_steps`). No `ContextValidator` (no `ODIN_ANTHROPIC_API_KEY`; chunk 5 builds `ClaudeContextValidator` when it is set, ADR-0013) → `VALIDATING_CONTEXT` is not registered (warning `worker.step_disabled` at startup). Otherwise every such task would raise `WorkerConfigError` → APP_PAUSED and stall the whole worker, reminders included. Those tasks simply wait until a worker with a validator runs.
 - `Worker.run()` (`worker/loop.py`):
   - runs up to `worker_concurrency` steps; it claims only when a slot is free (a claimed task waiting for a slot would burn its lease);
   - nothing claimable → sleeps `worker_poll_seconds`, interruptible by shutdown;

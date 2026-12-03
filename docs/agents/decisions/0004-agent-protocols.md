@@ -19,3 +19,7 @@ The spec treats model provider and coding-agent harness as replaceable (§15, §
 ## Consequences
 - Every implementation must return valid Pydantic models. Use structured output or tool calls, and validate before persisting.
 - Tests use scripted fakes (see `ScriptedValidator` in the tests).
+- Provider errors are translated by each implementation into `agents/errors.AgentError(kind=transient|permanent|app, retry_after)`, so the worker classifies failures without importing an SDK (ADR-0013).
+- Token usage is not part of any Protocol's return type. Implementations call `agents/usage.report_usage(...)` after each billed call; the worker records it as `agent.usage` events (ADR-0013). Fakes need not report anything.
+- First implementation: `agents/claude_context.ClaudeContextValidator` (ADR-0013).
+- `ContextVerdict.previous_questions_still_open` (default `false`) lets a validator say Odin's earlier questions are still unanswered and nothing new must be asked, so Odin posts a short still-waiting note instead of reworded questions (ADR-0013). Fakes that omit it keep the exact-hash behaviour.

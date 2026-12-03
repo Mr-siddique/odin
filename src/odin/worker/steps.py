@@ -4,9 +4,12 @@ A step is an async callable ``(session, task, ctx) -> None``. It makes its own O
 transitions on ``session`` and never commits; the worker commits (and releases the lease) after
 it returns. Only states with a registered step are ever claimed.
 
-Step authors: do not flush changes to the ``tasks`` row and then await slow work (LLM, GitHub).
-On Postgres the flushed UPDATE holds the row lock until commit, which blocks webhooks and the
-heartbeat's lease renewal.
+Step authors: do slow work (LLM, GitHub reads) first and touch the database afterwards. The
+runner hands over ``session`` with no transaction open; the step's first statement begins one,
+which then stays open until the worker commits. A flushed change to the ``tasks`` row followed by
+slow work is worse: on Postgres the UPDATE holds the row lock until commit, which blocks webhooks
+and the heartbeat's lease renewal. Before an external write that must not happen for stale
+context (a GitHub comment), call ``services.tasks.ensure_not_superseded`` (ADR-0012).
 """
 
 from collections.abc import Awaitable, Callable, Mapping

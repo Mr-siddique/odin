@@ -65,6 +65,14 @@ async def find_latest_task(session: AsyncSession, repository_id: int, issue_numb
     return (await session.execute(stmt)).scalar_one_or_none()
 
 
+class TaskSuperseded(Exception):
+    """The task changed since the worker claimed it (a webhook edited, replied or moved it).
+
+    A step raises it to drop its result before an irreversible side effect such as a GitHub
+    comment; the worker rolls the step back and records SUPERSEDED (ADR-0012). Lives here, not in
+    ``odin.worker``, so orchestrator steps can raise it without importing the worker."""
+
+
 async def is_superseded(session: AsyncSession, task_id: int, expected_version: int) -> bool:
     """True if the task changed since a worker claimed it (e.g. the issue was edited mid-run).
 
@@ -73,3 +81,13 @@ async def is_superseded(session: AsyncSession, task_id: int, expected_version: i
     """
     current = (await session.execute(select(Task.version).where(Task.id == task_id))).scalar_one_or_none()
     return current != expected_version
+
+
+async def ensure_not_superseded(session: AsyncSession, task_id: int, expected_version: int) -> None:
+    """Raise ``TaskSuperseded`` if the committed row's version is no longer ``expected_version``.
+
+    Call it right before an external write (GitHub) that must not happen for stale context. The
+    read is a fresh column SELECT (never the identity map); under Postgres READ COMMITTED (the
+    only isolation level Odin uses) each statement sees the latest committed version."""
+    if await is_superseded(session, task_id, expected_version):
+        raise TaskSuperseded(f"task {task_id} changed since version {expected_version}")

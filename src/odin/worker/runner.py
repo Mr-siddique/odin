@@ -4,11 +4,14 @@ Transactions, in order:
 
 1. (if the step needs GitHub) a short one that resolves the client (``client_for``) and commits,
    so the ``repositories`` row lock is not held during slow work;
-2. the step's own: load the task, check it was not superseded, run the step, flush (the ORM's
-   ``Task.version`` check for a dirty row), then release the lease guarded by owner AND the
+2. a short read: load the task, check it was not superseded, commit (ends the transaction, keeps
+   the loaded task: ``expire_on_commit=False``);
+3. the step's own, autobegun by its first statement after its slow work: run the step, flush (the
+   ORM's ``Task.version`` check for a dirty row), then release the lease guarded by owner AND the
    version the row must have now (catches supersession of a step that never dirtied the row),
-   reset failure bookkeeping, commit;
-3. on failure, a NEW one, after (2) rolled back, that records the outcome and releases the lease.
+   reset failure bookkeeping, commit. A step that writes outside the DB (a GitHub comment) first
+   calls ``services.tasks.ensure_not_superseded``; ``TaskSuperseded`` maps to SUPERSEDED;
+4. on failure, a NEW one, after (3) rolled back, that records the outcome and releases the lease.
    If even that fails, BOOKKEEPING_FAILED is returned and the lease is left to expire.
 
 ``run_claimed`` returns a RunResult for every outcome; it only raises ``CancelledError``
@@ -16,7 +19,8 @@ Transactions, in order:
 
 Meanwhile a heartbeat renews the lease in its own short transactions and cancels the step if the
 task was superseded or the lease lost. Nothing here ever runs a webhook's work or holds a
-transaction across the step's slow calls except the step's own session.
+transaction open across a step's slow calls, provided the step does its slow work before its
+first write (rule in ``worker.steps``).
 """
 
 import asyncio
@@ -28,11 +32,12 @@ from sqlalchemy import inspect, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm.exc import StaleDataError
 
+from odin.agents.usage import AgentUsage, UsageSink, usage_sink
 from odin.db.models import Task, TaskEvent
 from odin.domain.backoff import retry_delay_seconds
 from odin.domain.states import TaskState
 from odin.github.client import GitHubGateway
-from odin.services.tasks import is_superseded, record_event, transition
+from odin.services.tasks import TaskSuperseded, is_superseded, record_event, transition
 from odin.worker.leases import Claim, as_utc, release_lease, renew_lease
 from odin.worker.outcomes import Outcome, Phase, RunResult, classify_failure, describe_error
 from odin.worker.steps import Clock, Step, StepContext, StepRegistry, WorkerConfigError, WorkerDeps
@@ -40,10 +45,6 @@ from odin.worker.steps import Clock, Step, StepContext, StepRegistry, WorkerConf
 log = structlog.get_logger()
 
 Sessionmaker = async_sessionmaker[AsyncSession]
-
-
-class _Superseded(Exception):
-    pass
 
 
 class _LeaseLost(Exception):
@@ -69,7 +70,7 @@ def _as_clock(now: Clock | datetime) -> Clock:
 def _check_claim(task: Task | None, claim: Claim) -> Task:
     """The task as claimed, or raise: changed by someone else, or no longer ours."""
     if task is None or task.version != claim.version or task.state is not claim.state:
-        raise _Superseded
+        raise TaskSuperseded
     if task.lease_owner != claim.worker_id:
         raise _LeaseLost
     return task
@@ -99,7 +100,7 @@ async def run_claimed(
 
     try:
         github = await _resolve_github(sessionmaker, claim, step, deps) if step.needs_github else None
-    except _Superseded:
+    except TaskSuperseded:
         return await _superseded(sessionmaker, claim)
     except _LeaseLost:
         return await _lease_lost(sessionmaker, claim)
@@ -138,15 +139,23 @@ async def _run_step(
     stop = asyncio.Event()
 
     async def body() -> None:
-        async with sessionmaker() as session:
+        # expire_on_commit=False whatever the sessionmaker says: the commit below must keep the
+        # task (and its eagerly loaded repository) usable without lazy loads (MissingGreenlet).
+        async with sessionmaker(expire_on_commit=False) as session:
             task = _check_claim(await session.get(Task, claim.task_id, populate_existing=True), claim)
-            await step.run(session, task, ctx)
+            # End the read transaction before the step's slow work (LLM, GitHub): no connection
+            # sits idle in a transaction for minutes. Correctness does not need it: the ORM flush
+            # is version-checked and the release below is guarded by owner AND version. The
+            # step's own statements autobegin a new transaction (READ COMMITTED on Postgres).
+            await session.commit()
+            with usage_sink(_usage_recorder(sessionmaker, claim)):
+                await step.run(session, task, ctx)
             await session.flush()  # StaleDataError here if the step dirtied the row and a webhook won
             # The version the row must have now: ours after our own UPDATE, else the claimed one.
             expected = inspect(task).attrs.version.loaded_value
             if not isinstance(expected, int):
                 log.warning("worker.version_unverifiable", task_id=claim.task_id)  # step expired the task
-                raise _Superseded
+                raise TaskSuperseded
             state.committing = True
             released = await release_lease(
                 session,
@@ -160,7 +169,7 @@ async def _run_step(
                 row = (await session.execute(select(Task.lease_owner).where(Task.id == claim.task_id))).one_or_none()
                 if row is None or row.lease_owner != claim.worker_id:
                     raise _LeaseLost
-                raise _Superseded  # version or state changed under us
+                raise TaskSuperseded  # version or state changed under us
             await session.commit()
             state.committed = True
 
@@ -187,7 +196,7 @@ async def _run_step(
         return await _superseded(sessionmaker, claim)
     exc = step_task.exception()
     assert exc is not None
-    if isinstance(exc, _Superseded | StaleDataError):
+    if isinstance(exc, TaskSuperseded | StaleDataError):
         return await _superseded(sessionmaker, claim)
     if isinstance(exc, _LeaseLost):
         return await _lease_lost(sessionmaker, claim)
@@ -278,6 +287,19 @@ def _event(claim: Claim, kind: str, **payload: object) -> TaskEvent:
     )
 
 
+def _usage_recorder(sessionmaker: Sessionmaker, claim: Claim) -> UsageSink:
+    """Agent token usage, written in its own short transaction as soon as it is reported (ADR-0013):
+    tokens are billed whether or not the step's result is later kept, superseded or rolled back.
+    Inserting an event row never touches the ``tasks`` row, so it cannot conflict with webhooks."""
+
+    async def record(usage: AgentUsage) -> None:
+        async with sessionmaker() as session:
+            session.add(_event(claim, "agent.usage", **usage.as_payload()))
+            await session.commit()
+
+    return record
+
+
 async def _superseded(sessionmaker: Sessionmaker, claim: Claim) -> RunResult:
     """The step's changes were rolled back; note it and release. Attempts are unchanged."""
     log.info("worker.superseded", task_id=claim.task_id, worker_id=claim.worker_id)
@@ -337,7 +359,7 @@ async def _write_failure(
     async with sessionmaker() as session:
         try:
             task = _check_claim(await session.get(Task, claim.task_id, populate_existing=True), claim)
-        except _Superseded:
+        except TaskSuperseded:
             return await _superseded(sessionmaker, claim)
         except _LeaseLost:
             return await _lease_lost(sessionmaker, claim)

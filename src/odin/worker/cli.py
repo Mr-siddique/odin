@@ -6,7 +6,8 @@ SIGTERM / SIGINT. A second signal cancels in-flight steps at once (leases are st
 If a step ignores cancellation, the worker abandons it and ``main`` ends the process with
 ``os._exit`` instead of letting ``asyncio`` wait for it forever (its lease then expires).
 
-Startup fails fast (exit code 2, no secrets logged) when the GitHub App is not configured or the
+Startup fails fast (exit code 2, no secrets logged) when the GitHub App is not configured, the
+Claude client cannot be built safely (e.g. ``ANTHROPIC_CUSTOM_HEADERS`` is set, ADR-0013), or the
 worker's clock is too far from the database's (leases use the worker's clock).
 """
 
@@ -23,6 +24,7 @@ import structlog
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from odin.agents.claude_context import AnthropicConfigError, ClaudeContextValidator
 from odin.agents.protocols import ContextValidator
 from odin.config import Settings, get_settings
 from odin.db.session import make_engine, make_sessionmaker
@@ -106,7 +108,35 @@ async def serve(
 ) -> int:
     """Run the worker until shut down. Returns the process exit code.
 
+    Without an injected ``context_validator``, a ``ClaudeContextValidator`` is built when
+    ``ODIN_ANTHROPIC_API_KEY`` is set (ADR-0013); it owns its own HTTP client (the SDK uses
+    ``httpx2``, not ``httpx``) and is closed on the way out. Without a key, VALIDATING_CONTEXT is not
+    registered (``worker_steps`` warns).
+
     ``on_worker`` is called with the Worker before it starts (tests use it to stop it)."""
+    owned_validator: ClaudeContextValidator | None = None
+    if context_validator is None and settings.anthropic_api_key.get_secret_value():
+        try:
+            owned_validator = ClaudeContextValidator.from_settings(settings)
+        except AnthropicConfigError as exc:
+            # Messages name the setting or variable, never its value (G6).
+            log.critical("worker.anthropic_not_configured", error=str(exc))
+            return EXIT_CONFIG
+        context_validator = owned_validator
+        log.info("worker.context_validator", model=settings.context_model, effort=settings.context_effort)
+    try:
+        return await _serve(settings, context_validator, install_signal_handlers, on_worker)
+    finally:
+        if owned_validator is not None:
+            await owned_validator.aclose()
+
+
+async def _serve(
+    settings: Settings,
+    context_validator: ContextValidator | None,
+    install_signal_handlers: bool,
+    on_worker: Callable[[Worker], None] | None,
+) -> int:
     http = httpx.AsyncClient(timeout=30.0)
     try:
         try:

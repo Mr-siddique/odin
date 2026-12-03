@@ -391,6 +391,7 @@ async def test_serve_runs_and_shuts_down_cleanly(tmp_path: Path, settings: Setti
             "database_url": f"sqlite+aiosqlite:///{db}",
             "github_app_id": "12345",
             "github_app_private_key_path": str(pem),
+            "anthropic_api_key": SecretStr(""),
         }
     )
     seen: list[Worker] = []

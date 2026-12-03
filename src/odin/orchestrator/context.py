@@ -3,29 +3,103 @@
 import dataclasses
 import hashlib
 import json
+import re
+import unicodedata
 from datetime import datetime
 
 import structlog
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from odin.agents.errors import AgentOutputError
 from odin.agents.protocols import ContextValidator, ContextVerdict
 from odin.config import Settings
 from odin.db.models import Clarification, Task, utcnow
 from odin.domain.states import TaskState
 from odin.domain.trust import is_trusted_commenter
 from odin.github.client import GitHubGateway, IssueSnapshot
-from odin.orchestrator.comments import CLARIFICATION_MARKER, comment_link, is_odin_authored
+from odin.orchestrator.comments import CLARIFICATION_MARKER, comment_link, is_odin_identity
 from odin.orchestrator.reminders import schedule_reminders
-from odin.services.tasks import record_event, transition
+from odin.services.tasks import ensure_not_superseded, record_event, transition
 
 log = structlog.get_logger()
 
 
+# Output hardening for questions Odin posts publicly (ADR-0013). Validator output is derived from
+# untrusted issue text, so every validator's questions pass through ``questions_for``, the only
+# producer of what ``render_questions`` posts.
+MAX_QUESTIONS = 5
+# Per item from the validator (a question, a missing fact or a conflict), before templating.
+MAX_ITEM_CHARS = 300
+
+_WHITESPACE = re.compile(r"\s+")
+# Invisible characters that could hide or reorder text are removed: every control (Unicode category
+# Cc: C0/C1) and format character (Cf: zero-width characters, bidi embeddings/overrides/isolates,
+# soft hyphen, Arabic letter mark, U+180E, invisible "tag" characters U+E0000-E007F, ...), plus
+# characters that are not Cf but render blank: the combining grapheme joiner and Hangul fillers.
+_INVISIBLE_CATEGORIES = frozenset({"Cc", "Cf"})
+_INVISIBLE_EXTRA = frozenset("\u034f\u115f\u1160\u180e\u3164\uffa0")
+# GitHub notifies @user and @org/team. A zero-width joiner after the @ breaks the mention but
+# reads the same. Applied to every @ followed by a name character (also e-mail addresses).
+_MENTION = re.compile(r"@(?=[A-Za-z0-9_-])")
+# GitHub cross-references (#123, owner/repo#123, GH-123) create "mentioned this" timeline entries on
+# the referenced issue or PR, in any public repository. Same technique: a zero-width joiner before
+# the number. Commit SHAs are not neutralised (they only link, they notify no one).
+_ISSUE_REF = re.compile(r"#(?=[0-9])")
+_GH_REF = re.compile(r"\b(GH-)(?=[0-9])", re.IGNORECASE)
+ZWJ = "\u200d"
+
+
+def _strip_invisible(text: str) -> str:
+    return "".join(
+        ch for ch in text if ch not in _INVISIBLE_EXTRA and unicodedata.category(ch) not in _INVISIBLE_CATEGORIES
+    )
+
+
+def _plain(text: str, limit: int = MAX_ITEM_CHARS) -> str:
+    """One line, no invisible characters, at most ``limit`` visible characters."""
+    text = _strip_invisible(_WHITESPACE.sub(" ", text))  # newlines/tabs become spaces first
+    text = _WHITESPACE.sub(" ", text).strip()
+    return text[: limit - 1].rstrip() + "…" if len(text) > limit else text
+
+
+def _escape(text: str) -> str:
+    """Make one plain line inert in a GitHub comment. Apply exactly once (not idempotent).
+
+    ``&``/``<``/``>`` become entities: no HTML, no HTML comments (so no ``CLARIFICATION_MARKER``),
+    no entity tricks such as ``&#64;`` for ``@``. ``\\`` is doubled first, then ``[``/``]`` are
+    backslash-escaped: no markdown links or images (without the first step, ``\\[`` from the model
+    would become ``\\\\[``, an escaped backslash followed by a live ``[``). @mentions get a
+    zero-width joiner (inserted here, after ``_plain`` stripped every other invisible character), and
+    so do issue/PR cross-references (``#12``, ``owner/repo#12``, ``GH-12``). Deterministic, so
+    ``questions_hash`` is stable. Bare URLs are still autolinked by GitHub.
+    """
+    text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    text = text.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
+    text = _ISSUE_REF.sub("#" + ZWJ, text)
+    text = _GH_REF.sub(lambda m: m.group(1) + ZWJ, text)
+    return _MENTION.sub("@" + ZWJ, text)
+
+
+def sanitize_question(text: str, limit: int = MAX_ITEM_CHARS) -> str:
+    """A validator-supplied string as a single safe line for a public comment."""
+    return _escape(_plain(text, limit))
+
+
 def questions_for(verdict: ContextVerdict) -> list[str]:
-    questions = verdict.questions or [f"Could you clarify: {m}?" for m in verdict.missing]
-    conflicts = [f"These requirements appear to conflict: {c}. Which is intended?" for c in verdict.conflicts]
-    return conflicts + questions
+    """The questions to post: conflicts first (they must never be dropped in favour of detail
+    questions), then the validator's questions, or one per missing item if it asked none.
+    Each item is flattened to one line and capped at ``MAX_ITEM_CHARS``; empty items are dropped;
+    at most ``MAX_QUESTIONS``; finally escaped for posting (``_escape``)."""
+
+    def plain(items: list[str]) -> list[str]:
+        return [p for p in map(_plain, items) if p]
+
+    questions = plain(verdict.questions) or [f"Could you clarify: {m.rstrip('?.')}?" for m in plain(verdict.missing)]
+    conflicts = [
+        f"These requirements appear to conflict: {c.rstrip('.')}. Which is intended?" for c in plain(verdict.conflicts)
+    ]
+    return [_escape(q) for q in (conflicts + questions)[:MAX_QUESTIONS]]
 
 
 def questions_hash(questions: list[str]) -> str:
@@ -34,6 +108,7 @@ def questions_hash(questions: list[str]) -> str:
 
 
 def render_questions(questions: list[str], follow_up: bool) -> str:
+    """``questions`` must come from ``questions_for`` (already sanitized and escaped)."""
     intro = (
         "Thanks for the update. Odin still needs a little more information before it can safely implement this issue."
         if follow_up
@@ -55,11 +130,14 @@ def render_still_waiting(link: str) -> str:
 
 
 def trusted_view(snapshot: IssueSnapshot, settings: Settings) -> IssueSnapshot:
-    """Drop comments from untrusted users (ADR-0007). Odin's own comments stay for history."""
+    """Drop comments from untrusted users (ADR-0007). Odin's own comments stay for history.
+
+    "Odin's own" is decided by identity only (``is_odin_identity``), never by the body marker:
+    anyone can type ``CLARIFICATION_MARKER``."""
     kept = [
         c
         for c in snapshot.comments
-        if is_odin_authored(settings, login=c.author, via_app_id=c.via_app_id, body=c.body)
+        if is_odin_identity(settings, login=c.author, via_app_id=c.via_app_id)
         or is_trusted_commenter(
             login=c.author,
             author_association=c.author_association,
@@ -80,12 +158,22 @@ async def run_context_validation(
 ) -> None:
     """Evaluate the *complete* latest issue context and move the task on. Caller commits.
 
-    If a trusted edit or reply lands while this runs, the commit fails on the Task version
-    check and the worker re-runs the step against the newer context.
+    If a trusted edit or reply lands while this runs, nothing is posted: right before the GitHub
+    comment the task's committed version is re-read and ``TaskSuperseded`` raised if it moved
+    (the worker records SUPERSEDED and re-runs the step against the newer context). Otherwise the
+    commit fails on the Task version check. Slow work (GitHub read, validator) comes before the
+    first database statement (ADR-0012 step rule).
     """
     if task.state is not TaskState.VALIDATING_CONTEXT:
         raise ValueError(f"task {task.id} is {task.state}, expected VALIDATING_CONTEXT")
     now = now or utcnow()
+    # The pre-post supersession check compares the committed version with this one. A task with
+    # pending changes would be autoflushed (bumping ``version`` in this very transaction) and then
+    # look superseded by itself, silently skipping the post; refuse it loudly instead. The worker
+    # always hands over a clean task (ADR-0012: slow work first, writes at the end).
+    if session.is_modified(task):
+        raise ValueError(f"task {task.id} has unflushed changes; context validation needs a clean task")
+    claimed_version = task.version
 
     snapshot = trusted_view(await github.get_issue_snapshot(task.repository.full_name, task.issue_number), settings)
     verdict = await validator.evaluate(snapshot)
@@ -109,7 +197,6 @@ async def run_context_validation(
         return
 
     questions = questions_for(verdict)
-    q_hash = questions_hash(questions)
     prior_questions = (
         (
             await session.execute(
@@ -122,17 +209,29 @@ async def run_context_validation(
         .all()
     )
     latest = prior_questions[-1] if prior_questions else None
+    q_hash = questions_hash(questions)
 
-    if latest is not None and latest.questions_hash == q_hash:
-        # Same questions as last time: don't repeat them, acknowledge the reply and point back.
+    # A new conflict is never hidden behind "still waiting" (conflicts are never dropped).
+    still_open = verdict.previous_questions_still_open and not verdict.conflicts
+    if latest is not None and (still_open or latest.questions_hash == q_hash):
+        # Nothing new to ask (the validator says Odin's last questions are still open, or it
+        # produced exactly the same ones): don't repeat them, acknowledge the reply and point back.
+        # The flag is what works with an LLM, which rewords on every sample (ADR-0013).
         body, kind, stored_hash = (
             render_still_waiting(comment_link(task, latest.github_comment_id)),
             "still_waiting",
             None,
         )
     else:
+        if not questions:
+            # "Not sufficient" with nothing to ask: never post an empty or generic comment. A new
+            # sample usually fixes it; worker_max_attempts bounds the retries.
+            raise AgentOutputError("validator found the context insufficient but gave no questions, gaps or conflicts")
         body, kind, stored_hash = render_questions(questions, follow_up=latest is not None), "question", q_hash
 
+    # The validator call can take minutes; a trusted reply or edit may have landed meanwhile.
+    # A posted comment cannot be rolled back, so drop a stale result here (G4/G8).
+    await ensure_not_superseded(session, task.id, claimed_version)
     comment_id = await github.create_issue_comment(task.repository.full_name, task.issue_number, body)
     session.add(
         Clarification(task_id=task.id, kind=kind, github_comment_id=comment_id, body=body, questions_hash=stored_hash)

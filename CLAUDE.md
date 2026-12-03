@@ -21,6 +21,8 @@ The product spec is [project.md](project.md). This file is the router; read only
 | Reminders / waiting for context | [ADR-0008](docs/agents/decisions/0008-clarification-reminders.md) | `src/odin/orchestrator/reminders.py` | `tests/test_reminders.py` |
 | Issue edited mid-run, worker interruption | guardrails G8, [ADR-0006](docs/agents/decisions/0006-mid-run-issue-edits.md) | `src/odin/services/intake.py`, `services/tasks.is_superseded` | `tests/test_intake_and_context.py` |
 | Agent roles (dev / QA / reviewer) | [ADR-0004](docs/agents/decisions/0004-agent-protocols.md) | `src/odin/agents/protocols.py` | — |
+| Claude context validator, agent usage, Anthropic errors | [ADR-0013](docs/agents/decisions/0013-claude-context-validator.md) | `src/odin/agents/claude_context.py`, `src/odin/agents/usage.py` | `tests/test_claude_context.py`, `tests/test_qa_5.py` |
+| Worker process, leases, reminders job | [ADR-0012](docs/agents/decisions/0012-worker-leases.md), [ADR-0008](docs/agents/decisions/0008-clarification-reminders.md) | `src/odin/worker/` | `tests/test_worker_*.py`, `tests/test_qa_3c.py` |
 | GitHub API calls | guardrails G4 | `src/odin/github/` | fakes in `tests/conftest.py` |
 | DB schema | "Schema changes" below | `src/odin/db/models.py`, `migrations/` | — |
 | Dashboard API (UI deferred, see memory.md) | spec §14 | `src/odin/api/tasks.py` | `tests/test_intake_and_context.py` |

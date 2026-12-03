@@ -1,6 +1,5 @@
 """How a step run ended, and how a failure is classified (ADR-0012 outcome table)."""
 
-import re
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
@@ -8,21 +7,13 @@ from typing import Literal
 
 import httpx
 
+from odin.agents.errors import AgentError
 from odin.github.app_auth import GitHubAppAuthError, InvalidRepoName
 from odin.github.errors import classify_response
+from odin.redaction import redact_secrets
 from odin.worker.steps import WorkerConfigError
 
 ERROR_MAX_CHARS = 500
-# GitHub token formats (ghs_ installation, ghp_/gho_/ghu_/ghr_, fine-grained github_pat_), bare
-# JWTs (the App JWT), and "Bearer <x>" / "token <x>" credentials. Defence in depth (G6): our GitHub
-# layer never puts secrets in messages, but an unexpected exception from a step might. Token
-# prefixes are matched without ``\b`` so e.g. "x_ghs_..." (underscore is a word char) is caught.
-_SECRET_RE = re.compile(
-    r"(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})"
-    r"|eyJ[\w-]+\.[\w-]+\.[\w-]+"
-    r"|(?i:bearer\s+)\S+"
-    r"|(?i:token\s+)\S+"
-)
 
 
 class Outcome(StrEnum):
@@ -71,7 +62,7 @@ def describe_error(exc: BaseException) -> str:
 
     Anything shaped like a GitHub token or bearer credential is replaced before truncation.
     """
-    message = _SECRET_RE.sub("[redacted]", str(exc))
+    message = redact_secrets(str(exc))
     text = f"{type(exc).__name__}: {message}" if message else type(exc).__name__
     return text[:ERROR_MAX_CHARS]
 
@@ -92,11 +83,19 @@ def classify_failure(exc: BaseException, *, phase: Phase, now: float) -> Failure
       ``find_repo_installation``). Any other ValueError (a JSON decode error, a pydantic
       ValidationError) is unexpected, hence transient, in either phase.
 
+    - ``AgentError`` (ADR-0013): its own ``kind`` and ``retry_after``. Agents translate their
+      SDK's errors (Anthropic: 401/402/403/404/spend cap → app; 429/5xx/529/network → transient;
+      413/"prompt is too long" → permanent; other 4xx → transient, logged as error) and unusable
+      model output (truncated/context window exceeded/refused → permanent;
+      schema-invalid/inconsistent → transient).
+
     ``phase`` is recorded with the failure; it does not change the classification.
     """
     error = describe_error(exc)
     if isinstance(exc, WorkerConfigError):
         return Failure("app", error)
+    if isinstance(exc, AgentError):
+        return Failure(exc.kind, error, exc.retry_after)
     if isinstance(exc, GitHubAppAuthError):
         if exc.status_code == 401 or (exc.status_code is None and not exc.transient):
             return Failure("app", error)

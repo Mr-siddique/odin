@@ -1,6 +1,7 @@
 """Application settings, loaded from environment variables prefixed with ``ODIN_``."""
 
 from functools import lru_cache
+from typing import Literal
 
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -28,7 +29,8 @@ class Settings(BaseSettings):
     github_webhook_secret: SecretStr = SecretStr("")
     # Login of the GitHub account Odin posts as (e.g. "super-coder-odin[bot]"); its own comments never
     # trigger re-evaluation. Empty by default: a real user's login here would silence that user.
-    # Empty matches nobody; CLARIFICATION_MARKER remains the primary self-detection.
+    # Empty matches nobody. Without it, intake still recognises Odin's comments by the App ID or the
+    # CLARIFICATION_MARKER, but trust decisions (what reaches an agent) use identity only (ADR-0007).
     github_bot_login: str = ""
 
     # Only comments from the issue author or these GitHub author associations can supply context.
@@ -61,6 +63,26 @@ class Settings(BaseSettings):
     worker_shutdown_grace_seconds: float = Field(default=30, ge=0)
     # How often the worker looks for due clarification reminders (ADR-0008).
     worker_reminder_interval_seconds: float = Field(default=60, gt=0)
+
+    # Claude (ADR-0013). Empty key = no ContextValidator: odin-worker does not register the
+    # VALIDATING_CONTEXT step (startup warning) and such tasks wait. Never logged.
+    anthropic_api_key: SecretStr = SecretStr("")
+    # Passed explicitly so an ambient ANTHROPIC_BASE_URL can never redirect the key elsewhere.
+    anthropic_base_url: str = "https://api.anthropic.com"
+    # Per-request timeout. Requests are not streamed; keep context_max_tokens modest.
+    anthropic_timeout_seconds: float = Field(default=600, gt=0)
+    # SDK-level quick retries (connection errors, 408/409/429/5xx). The worker retries the whole
+    # step with backoff on top of this, so keep it low.
+    anthropic_max_retries: int = Field(default=1, ge=0, le=5)
+    # Context validation (spec §4): one structured call per evaluation.
+    context_model: str = "claude-opus-5-5"
+    # Opus 5.5 always thinks; effort is the only depth control (API default: medium). xhigh/max
+    # are deliberately not allowed: thinking counts toward context_max_tokens (capped at 32000
+    # because requests are not streamed), deeper effort makes truncation common, and a truncated
+    # answer (stop_reason max_tokens) BLOCKs the task, i.e. every task one by one (ADR-0013).
+    context_effort: Literal["low", "medium", "high"] = "medium"
+    # Includes thinking tokens. A truncated answer BLOCKs the task, so leave headroom.
+    context_max_tokens: int = Field(default=16000, ge=1024, le=32000)
 
     def is_own_app(self, app_id: object) -> bool:
         """True only if ``app_id`` is this App's numeric ID (``github_app_id`` set and numeric)."""

@@ -27,6 +27,8 @@ def settings() -> Settings:
         github_webhook_secret=SecretStr(WEBHOOK_SECRET),
         api_token=SecretStr(API_TOKEN),
         github_bot_login="odin-bot",
+        # Hermetic: never pick up a real key from a developer's .env.
+        anthropic_api_key=SecretStr(""),
     )
 
 
