@@ -11,7 +11,7 @@ _Last updated: 2026-12-03_
 - State machine with all 13 spec states (§10) and an audited transition service.
 - PR approval gate (pure function, same-SHA rule).
 - GitHub webhook endpoint: HMAC verification (fails closed), delivery-ID dedup, handlers for `issues.labeled`, `issues.edited` and `issue_comment.created`.
-- Context-validation step: posts focused clarifications, suppresses identical repeats and re-evaluates the full history after a reply. Spec scenarios B, C and D are covered by tests.
+- Context-validation step: posts focused clarifications, suppresses identical repeats and re-evaluates the full history after a reply; an `unsupported` issue gets a one-line notice (reason + retry hint) before BLOCKED. Spec scenarios B, C and D are covered by tests.
 - DB models for tasks, transitions, events, clarifications, approvals, findings and webhook deliveries, plus Alembic migration `0001`.
 - Dashboard read API under `/api` (bearer token).
 - Worker (ADR-0012): DB-as-queue with leases (`worker/leases.py`), `run_claimed` with heartbeat, cooperative cancellation and classified outcomes (`worker/runner.py`, `outcomes.py`), migration `0003`. Process loop `worker/loop.Worker` (concurrency, poll, pause on APP_PAUSED, graceful shutdown) and CLI `odin-worker` (`worker/cli.py`: one shared httpx client, fail fast without App config or with clock skew > lease/6, registers only steps whose dependencies exist).
@@ -71,20 +71,26 @@ _Last updated: 2026-12-03_
 6. **No dashboard UI for now.** Focus on the backend pipeline first. Keep the existing small `/api` endpoints (repository registration and task inspection, useful for debugging), but don't extend them for dashboard needs. Keep writing `TaskEvent`s, including `agent.usage` for cost, so the data exists when the dashboard is built.
 7. Triggers: the `agent` label **and** a `/odin` comment, both insiders only (issue authors can answer questions but not start work). Re-trigger: BLOCKED resumes, PR_CREATED is ignored, FAILED/CANCELLED starts fresh. Odin acts as GitHub App `super-coder-odin`, not a personal token (ADR-0010).
 
+## Product decisions (2026-12-03)
+
+8. A PR Odin opened that is closed without merging leaves the task `PR_CREATED`; re-triggering stays ignored. No `pull_request.closed` handling.
+9. A reminder that hits a permanent GitHub error stops the series and the task keeps waiting in `WAITING_FOR_CONTEXT` (no move to BLOCKED).
+10. Context validator effort stays `medium` (the default, ADR-0013).
+11. An issue Claude classifies as `unsupported` gets a one-line GitHub comment saying Odin can't work on it and why (e.g. it is a question, not a code change), plus how to retry (edit, then a maintainer removes and re-adds the label; a plain edit does not resume a BLOCKED task). The task still goes to BLOCKED. Built 2026-12-03 (ADR-0013, `ContextVerdict.unsupported_reason`).
+12. The fix-loop round count (`fix_iterations`) is **not** reset by an issue edit or by unblocking a BLOCKED task: the 3-round budget is per task, so repeated edits can't buy unlimited rounds (applies when the fix loop is built, chunk 9).
+
 ## Open questions
 
 1. Should a trusted **comment** (not an edit) posted mid-run also interrupt the run? Currently it is only recorded.
-2. Should an issue edit, or unblocking a BLOCKED task (ADR-0010), reset the `fix_iterations` budget? Decide with the fix loop.
-3. BLOCKED vs FAILED semantics (scenario F). Re-trigger recovery is decided (ADR-0010: BLOCKED resumes, FAILED/CANCELLED starts fresh); when to *choose* BLOCKED vs FAILED is still open.
-4. What counts as a "substantial" fix iteration (§8)? For now, every fix commit counts.
-5. Is ADR-0008's reading of "1d–2d–4d" (reminders only when there is no reply) right?
-6. If a PR Odin opened is closed without merging, the task stays `PR_CREATED` and re-triggering is ignored. Should Odin listen for `pull_request.closed` and allow a fresh run? (Needs the `pull_request` webhook event.)
-7. When a reminder hits a permanent GitHub error (404/403), the series stops and the task waits silently in `WAITING_FOR_CONTEXT`. Should it move to `BLOCKED` instead so someone notices?
-8. Context validator effort: `medium` (API default, cheaper) or `high`? Decide after the first live runs on real issues (ADR-0013).
-9. Should an unsupported issue type (now BLOCKED silently, as before) get a short GitHub comment explaining why Odin won't work on it?
+2. BLOCKED vs FAILED semantics (scenario F). Re-trigger recovery is decided (ADR-0010: BLOCKED resumes, FAILED/CANCELLED starts fresh); when to *choose* BLOCKED vs FAILED is still open.
+3. What counts as a "substantial" fix iteration (§8)? For now, every fix commit counts.
+4. Is ADR-0008's reading of "1d–2d–4d" (reminders only when there is no reply) right?
+5. **Known gap (G4):** a context-validation comment (questions, still-waiting or unsupported notice) whose POST times out *after* GitHub created it is retried as transient and posted again (strict xfail `test_ambiguous_post_failure_does_not_duplicate`). The reminder job already handles this ("outcome unknown"). Fix candidates: look for an existing Odin comment created since the claim before posting, or treat ambiguous failures as posted. Decide before chunk 10 (PR/branch writes need the same).
 
 ## Session log
 
+- 2026-12-03: Decision 11 committed after QA (4 low: F1/F2/F4 fixed, F3 duplicate-on-ambiguous-POST recorded as open question 5) and senior review (2 low + nits, all fixed): the retry hint says "a maintainer" (outside authors can't label), `previous_questions_still_open` wording excludes notices, label shown verbatim, no "….". ADR-0006/0010 point at decision 12.
+- 2026-12-03: Product decision 11 built (dev agent): an `unsupported` verdict posts one marker-prefixed line with the sanitised `unsupported_reason` (≤200 chars, `_plain`+`_escape`, generic fallback when empty) and the retry hint (edit, then remove and re-add the trigger label), after `ensure_not_superseded`; `Clarification(kind="unsupported")` + `context.unsupported_posted` event; then BLOCKED. No schema change. ADR-0013 updated.
 - 2026-12-03: Chunk 5 committed after QA (6 findings), senior review (6) and a focused re-review (5 low). Last fixes: a `previous_questions_still_open` flag never hides a new conflict; `run_context_validation` refuses a task with unflushed changes (an autoflush would make the pre-post check report a false SUPERSEDED); full GitHub issue URLs in questions are an accepted residual (they still create cross-references). Never run against the live API yet: first live run on odin-sandbox must confirm the schema is accepted, prompt caching hits (`cache_read_input_tokens > 0` on the second call) and the questions are good.
 - 2026-12-03: Chunk 5 senior-review fixes (dev agent): F2 (high) re-check the version before posting a clarification (`services.tasks.TaskSuperseded`/`ensure_not_superseded`, the runner's supersession signal is now public); F1 the runner commits the step's read before slow work (`expire_on_commit=False`), no transaction open during `evaluate`; F3 owner decision: `ContextVerdict.previous_questions_still_open` + prompt → still-waiting note with an LLM; F4 `#N`/`GH-N` references neutralised; F5 `context_effort` limited to low/medium/high; nits: shared `odin.redaction`, ADR-0013 JSON-escape wording, dropped the moot post-deploy re-post note. Postgres tests run on a scratch DB (dropped). ADR-0004/0012/0013 updated.
 - 2026-12-03: Chunk 5 QA fixes (dev agent): F2 trust decisions use identity only, never the body marker (`is_odin_identity`); F1 `\` escaped before brackets; F3 all Cc/Cf (+ blank-rendering) characters stripped from questions; F4 owner decision: unclassified 4xx (incl. config 400s) transient + logged at error, 413/"prompt is too long" stay permanent; F5 `model_context_window_exceeded` → permanent; F6 owner decision: `ANTHROPIC_CUSTOM_HEADERS` set → refuse to start (exit 2). ADR-0013 and ADR-0007 updated.

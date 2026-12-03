@@ -406,7 +406,9 @@ async def test_qa5_unsupported_blocks_even_when_sufficient(session: AsyncSession
     task = (await session.execute(select(Task))).scalar_one()
     gh = FakeGitHub()
     await run_context_validation(session, task, gh, ScriptedValidator(v), settings, now=T0)
-    assert task.state is TaskState.BLOCKED and gh.posted == []
+    # Product decision 11: still BLOCKED, now with a one-line explanation (generic fallback reason).
+    assert task.state is TaskState.BLOCKED and len(gh.posted) == 1
+    assert "Odin can't work on this issue" in gh.posted[0]
 
 
 # --- 4. error mapping -----------------------------------------------------------------------------

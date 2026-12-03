@@ -22,7 +22,7 @@ Odin needs a GitHub identity to read issues, comment, push branches and open PRs
    - `PR_CREATED`: nothing starts (event `intake.trigger_ignored_pr_open`). Follow-ups belong on the PR.
    - `FAILED`, `CANCELLED` or none: a fresh task.
    - If an active task exists, `/odin` is an ordinary reply on it.
-   - Whether unblocking resets `fix_iterations` is undecided (memory.md open question 2); decide it with the fix loop.
+   - Unblocking does not reset `fix_iterations` (memory.md product decision 12).
 
 ## Configuration (`.env`, never committed)
 `ODIN_GITHUB_APP_ID`, `ODIN_GITHUB_APP_CLIENT_ID`, `ODIN_GITHUB_APP_PRIVATE_KEY_PATH` (`.secrets/github-app.pem`, git-ignored, chmod 600), `ODIN_GITHUB_WEBHOOK_SECRET`, `ODIN_GITHUB_BOT_LOGIN=super-coder-odin[bot]`. In development, webhooks go to a smee.io channel that is forwarded to localhost.

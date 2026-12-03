@@ -183,7 +183,8 @@ class Clarification(Base):
     """Every comment Odin posted while gathering context.
 
     kind: "question" (new or changed questions), "still_waiting" (a reply did not answer the
-    open questions), "reminder" (no reply yet, scheduled nudge).
+    open questions), "reminder" (no reply yet, scheduled nudge), "unsupported" (Odin won't work on
+    the issue; history only, never read by the clarification logic).
     """
 
     __tablename__ = "clarifications"

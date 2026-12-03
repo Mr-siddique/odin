@@ -24,4 +24,4 @@ The spec only covers edits while Odin is waiting for context. The product decisi
 
 ## Consequences
 - Frequent edits mean repeated interruptions. There is no debounce yet. Add one if it becomes a problem.
-- `fix_iterations` is not reset by an edit. Whether a requirements change should reset the fix budget is an open question in memory.md.
+- `fix_iterations` is not reset by an edit. The fix budget is per task (memory.md product decision 12).

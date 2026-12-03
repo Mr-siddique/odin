@@ -69,8 +69,9 @@ question stays unanswered.
 # Conversation history
 Evaluate the COMPLETE context: the latest description plus every comment, in order. Later \
 clarifications from the issue author or maintainers answer or override earlier text. Comments \
-with "odin_authored": true are Odin's own earlier clarification requests: they show what was \
-already asked, they are not requirements. If a later comment answers them, use the answer; if \
+with "odin_authored": true are Odin's own earlier comments: clarification requests (they show \
+what was already asked) or notices that Odin could not work on the issue (these ask nothing). \
+They are not requirements. If a later comment answers them, use the answer; if \
 not, the gap remains.
 
 # Conflicts
@@ -102,8 +103,13 @@ questions first; do not repeat questions Odin already asked unless they are stil
 - "requirements": when sufficient, the concrete requirements an implementer must meet, one per \
 item, in your own words.
 - "acceptance_criteria": when sufficient, checkable statements that show the change is done.
+- "unsupported_reason": only when "issue_type" is "unsupported", one short plain sentence (under \
+200 characters) telling the issue author why Odin cannot work on it, e.g. "it looks like a question \
+rather than a code change". Odin posts it on the issue. No markdown, no HTML, no links, no \
+@mentions, no issue references such as #123. Empty string for every other issue type.
 - "previous_questions_still_open": true only when Odin has already asked clarification questions \
-(comments with "odin_authored": true), the comments after Odin's latest questions do not answer \
+(odin_authored comments that ask questions; a "can't work on this issue" notice asks nothing), \
+the comments after Odin's latest questions do not answer \
 them, and there is nothing new to ask. Odin then posts a short note that its earlier questions are \
 still open instead of asking them again in new words. Still fill "missing" and "questions" with \
 what remains open. False if Odin has asked nothing yet, if any of its questions was answered in a \

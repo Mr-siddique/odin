@@ -122,6 +122,40 @@ def render_questions(questions: list[str], follow_up: bool) -> str:
     )
 
 
+# The "why" Odin posts for an unsupported issue (product decision 11). Untrusted model output
+# derived from issue text: same hardening as questions, tighter cap.
+MAX_UNSUPPORTED_REASON_CHARS = 200
+UNSUPPORTED_FALLBACK_REASON = "it does not look like a code change Odin can make in this repository"
+
+
+def unsupported_reason_for(verdict: ContextVerdict) -> str:
+    """The validator's reason as one safe line (``_plain`` + ``_escape``, at most
+    ``MAX_UNSUPPORTED_REASON_CHARS``), without trailing sentence punctuation; the generic fallback
+    if nothing visible remains."""
+    # Backticks become apostrophes: a stray one would pair with the label's code span and turn the
+    # retry hint into code (QA F1). Done here, not in ``_escape``, to keep ``questions_hash`` stable.
+    reason = _plain(verdict.unsupported_reason, MAX_UNSUPPORTED_REASON_CHARS).replace("`", "'").rstrip(" .!?;:…")
+    return _escape(reason) if reason else UNSUPPORTED_FALLBACK_REASON
+
+
+def render_unsupported(reason: str, trigger_label: str) -> str:
+    """``reason`` must come from ``unsupported_reason_for``. One visible line. A plain edit does not
+    resume a BLOCKED task (only a re-trigger does, ADR-0010), so the retry hint names the label.
+    ``/odin`` is deliberately not mentioned: Odin's comments must never look like a command."""
+    # Operator config, not issue text: only whitespace is collapsed (one line), everything else is
+    # shown verbatim because intake matches the label exactly. Applying a label needs triage access
+    # (an outside issue author can't), hence "a maintainer" (ADR-0010).
+    # CommonMark: a code span opened by N backticks may contain shorter runs; pad if it has any.
+    label = " ".join(trigger_label.split())
+    fence = "`" * (max((len(run) for run in re.findall(r"`+", label)), default=0) + 1)
+    pad = " " if "`" in label else ""
+    return (
+        f"{CLARIFICATION_MARKER}\nOdin can't work on this issue: {reason}. If it is a code change, edit the "
+        f"issue to describe it; a maintainer can then remove and re-add the {fence}{pad}{label}{pad}{fence} label "
+        "to try again."
+    )
+
+
 def render_still_waiting(link: str) -> str:
     return (
         f"{CLARIFICATION_MARKER}\nThanks for the reply. Odin re-read the whole issue, but the questions in "
@@ -180,6 +214,13 @@ async def run_context_validation(
     record_event(session, task, "context.verdict", verdict.model_dump())
 
     if verdict.issue_type == "unsupported":
+        # Tell the human why and how to retry (product decision 11). Same pre-post check as below.
+        body = render_unsupported(unsupported_reason_for(verdict), task.repository.trigger_label)
+        await ensure_not_superseded(session, task.id, claimed_version)
+        comment_id = await github.create_issue_comment(task.repository.full_name, task.issue_number, body)
+        # Recorded for history only: reminders and repeat detection read kind == "question" rows.
+        session.add(Clarification(task_id=task.id, kind="unsupported", github_comment_id=comment_id, body=body))
+        record_event(session, task, "context.unsupported_posted", {"comment_id": comment_id})
         await transition(session, task, TaskState.BLOCKED, "issue type unsupported by Odin MVP")
         return
 
