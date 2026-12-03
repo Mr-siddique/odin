@@ -24,7 +24,8 @@ first write (rule in ``worker.steps``).
 """
 
 import asyncio
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 
 import structlog
@@ -35,8 +36,11 @@ from sqlalchemy.orm.exc import StaleDataError
 from odin.agents.usage import AgentUsage, UsageSink, usage_sink
 from odin.db.models import Task, TaskEvent
 from odin.domain.backoff import retry_delay_seconds
+from odin.domain.pricing import ModelPrice
 from odin.domain.states import TaskState
 from odin.github.client import GitHubGateway
+from odin.sandbox.gateway import GatewayUsage, GatewayUsageSink
+from odin.services.budget import record_usage, task_spend
 from odin.services.tasks import TaskSuperseded, is_superseded, record_event, transition
 from odin.worker.leases import Claim, as_utc, release_lease, renew_lease
 from odin.worker.outcomes import Outcome, Phase, RunResult, classify_failure, describe_error
@@ -137,19 +141,24 @@ async def _run_step(
 ) -> RunResult:
     state = _StepState()
     stop = asyncio.Event()
+    prices = deps.settings.price_table()
 
     async def body() -> None:
         # expire_on_commit=False whatever the sessionmaker says: the commit below must keep the
         # task (and its eagerly loaded repository) usable without lazy loads (MissingGreenlet).
         async with sessionmaker(expire_on_commit=False) as session:
             task = _check_claim(await session.get(Task, claim.task_id, populate_existing=True), claim)
+            # The task's spend so far (ADR-0016), read here so the step needs no query before its
+            # slow work. Usage recorded later in this step is not included: agents that make
+            # several calls track their own spend on top (the LLM gateway does).
+            step_ctx = replace(ctx, task_spend_usd=await task_spend(session, task.id, prices))
             # End the read transaction before the step's slow work (LLM, GitHub): no connection
             # sits idle in a transaction for minutes. Correctness does not need it: the ORM flush
             # is version-checked and the release below is guarded by owner AND version. The
             # step's own statements autobegin a new transaction (READ COMMITTED on Postgres).
             await session.commit()
-            with usage_sink(_usage_recorder(sessionmaker, claim)):
-                await step.run(session, task, ctx)
+            with usage_sink(_usage_recorder(sessionmaker, claim, prices)):
+                await step.run(session, task, step_ctx)
             await session.flush()  # StaleDataError here if the step dirtied the row and a webhook won
             # The version the row must have now: ours after our own UPDATE, else the claimed one.
             expected = inspect(task).attrs.version.loaded_value
@@ -287,14 +296,39 @@ def _event(claim: Claim, kind: str, **payload: object) -> TaskEvent:
     )
 
 
-def _usage_recorder(sessionmaker: Sessionmaker, claim: Claim) -> UsageSink:
+def _usage_recorder(sessionmaker: Sessionmaker, claim: Claim, prices: Mapping[str, ModelPrice]) -> UsageSink:
     """Agent token usage, written in its own short transaction as soon as it is reported (ADR-0013):
     tokens are billed whether or not the step's result is later kept, superseded or rolled back.
     Inserting an event row never touches the ``tasks`` row, so it cannot conflict with webhooks."""
 
     async def record(usage: AgentUsage) -> None:
+        # Every new event carries its dollar cost (ADR-0016); an unpriced model keeps None and is
+        # priced conservatively on read (``services.budget.event_cost``). Gateway records reported
+        # twice are recorded once (``record_usage``).
+        context = {"worker_id": claim.worker_id, "state": claim.state.value, "claimed_version": claim.version}
         async with sessionmaker() as session:
-            session.add(_event(claim, "agent.usage", **usage.as_payload()))
+            await record_usage(session, claim.task_id, usage, prices, context)
+            await session.commit()
+
+    return record
+
+
+def gateway_usage_recorder(
+    sessionmaker: Sessionmaker, prices: Mapping[str, ModelPrice], worker_id: str
+) -> GatewayUsageSink:
+    """The sandbox's ``GatewayUsageSink`` (review M3): a retired gateway's records become
+    ``agent.usage`` events (idempotently, ``record_usage``) in one transaction, before the gateway is
+    removed. Raises if they could not be written, so the sandbox keeps the gateway. Records of a
+    task that no longer exists are dropped (logged): there is nothing left to budget."""
+
+    async def record(task_id: int, run_id: str, records: Sequence[GatewayUsage]) -> None:
+        context = {"worker_id": worker_id, "source": "gateway_drain"}
+        async with sessionmaker() as session:
+            if await session.get(Task, task_id) is None:
+                log.warning("worker.gateway_usage_orphaned", task_id=task_id, run_id=run_id, records=len(records))
+                return
+            for usage in records:
+                await record_usage(session, task_id, usage.as_agent_usage(), prices, context)
             await session.commit()
 
     return record

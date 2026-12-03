@@ -22,7 +22,6 @@ clone (ADR-0014).
 """
 
 import asyncio
-import io
 import re
 import shutil
 import tarfile
@@ -34,9 +33,11 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 import structlog
+from pydantic import SecretStr
 
 from odin.config import IMAGE_PATTERN, Settings
 from odin.redaction import redact_secrets
+from odin.sandbox.archive import single_regular_file as _single_regular_file
 from odin.sandbox.clone import CloneResult, HostGit, clone_repository, read_root_file
 from odin.sandbox.detect import (
     PACKAGE_JSON_MAX_BYTES,
@@ -46,6 +47,7 @@ from odin.sandbox.detect import (
     resolve_profile,
 )
 from odin.sandbox.errors import SandboxError, SandboxInfraError
+from odin.sandbox.gateway import GatewayConfig, GatewayUsage, GatewayUsageSink, LlmGateways
 from odin.sandbox.network import NetworkConfig, SandboxNetworks
 from odin.sandbox.process import ProcessRunner, ProcResult, SubprocessRunner, docker_env
 from odin.sandbox.protocols import ExecResult, WorkspaceSpec
@@ -112,6 +114,8 @@ class SandboxConfig:
     tmp_dir: Path | None
     detection: DetectionConfig
     network: NetworkConfig
+    # The per-run LLM gateway (ADR-0016); used only for specs with ``llm_budget_usd``.
+    gateway: GatewayConfig | None = None
 
     @classmethod
     def from_settings(cls, settings: Settings) -> "SandboxConfig":
@@ -140,6 +144,7 @@ class SandboxConfig:
             tmp_dir=Path(settings.sandbox_tmp_dir) if settings.sandbox_tmp_dir else None,
             detection=DetectionConfig.from_settings(settings),
             network=NetworkConfig.from_settings(settings),
+            gateway=GatewayConfig.from_settings(settings),
         )
 
     def label(self, name: str) -> str:
@@ -240,11 +245,20 @@ class DockerWorkspace:
         profile: StackProfile,
         networks: SandboxNetworks | None = None,
         network: str | None = None,
+        gateways: LlmGateways | None = None,
+        gateway: str | None = None,
+        llm_budget_usd: float | None = None,
+        run_id: str = "",
     ) -> None:
         self._cli = cli
+        self._run_id = run_id
         self._cfg = cli.config
         self._networks = networks
         self._network = network
+        self._gateways = gateways
+        self._gateway = gateway
+        self._gateway_usage: list[GatewayUsage] | None = None
+        self._llm_budget_usd = llm_budget_usd
         self._name = name
         self._branch = clone.branch
         self._resumed = clone.resumed
@@ -471,15 +485,62 @@ class DockerWorkspace:
         await asyncio.to_thread(dest.write_bytes, data)
         return True
 
+    @property
+    def llm_gateway(self) -> str | None:
+        return self._gateway
+
+    async def llm_usage(self) -> list[GatewayUsage]:
+        """The run's metered LLM requests so far (ADR-0016); [] without a gateway. After
+        ``destroy`` it returns what was collected right before the gateway was removed. Never
+        reports an unknown spend as zero: if the gateway's records can't be read at all, one
+        ``spend_unknown`` record charges the run's whole LLM budget (QA-6a F3)."""
+        if self._gateways is None or self._gateway is None:
+            return list(self._gateway_usage or [])
+        try:
+            return await self._gateways.read_usage(self._gateway, self._run_id)
+        except SandboxError as exc:
+            return [self._spend_unknown(exc)]
+
+    def _spend_unknown(self, exc: Exception) -> GatewayUsage:
+        assert self._gateways is not None
+        log.error(
+            "sandbox.gateway_spend_unknown",
+            container=self._gateway,
+            charged_usd=self._llm_budget_usd,
+            error=str(exc),
+        )
+        return self._gateways.spend_unknown(self._run_id, self._llm_budget_usd or 0.0)
+
     async def destroy(self) -> None:
-        """Remove the container. Never raises: a failure is logged and the startup sweep is the
-        backstop (label ``<prefix>.managed``)."""
+        """Remove the container (and the run's LLM gateway, after collecting its usage). Never
+        raises: a failure is logged and the startup sweep is the backstop (label
+        ``<prefix>.managed``)."""
         try:
             await self._cli.remove(self._name)
             self._destroyed = True
         except SandboxError as exc:
             log.warning("sandbox.destroy_failed", container=self._name, error=str(exc))
             return
+        if self._gateways is not None and self._gateway is not None:
+            try:
+                self._gateway_usage = await self._gateways.read_usage(self._gateway, self._run_id)
+            except SandboxError as exc:
+                # The gateway is the only holder of the run's records: stop it (the key leaves
+                # memory) but keep it, so they can still be copied out (a later ``llm_usage``, or
+                # the startup sweep, which records them before removing it, replacing this
+                # stand-in); until then the run's spend counts as its whole budget.
+                self._gateway_usage = [self._spend_unknown(exc)]
+                try:
+                    await self._gateways.stop(self._gateway)
+                except SandboxError as stop_exc:
+                    log.error("sandbox.gateway_stop_failed", container=self._gateway, error=str(stop_exc))
+                return  # the run network can't be removed while the gateway is attached
+            try:
+                await self._gateways.remove(self._gateway)
+                self._gateway = None
+            except SandboxError as exc:
+                log.warning("sandbox.gateway_destroy_failed", container=self._gateway, error=str(exc))
+                return  # the run network can't be removed while the gateway is attached
         if self._networks is not None and self._network is not None:
             # Disconnect the proxy and drop the run network; the proxy keeps serving other runs.
             try:
@@ -491,23 +552,6 @@ class DockerWorkspace:
 
 def _tail(data: bytes) -> str:
     return redact_secrets(data.decode("utf-8", "replace").strip())[-1000:]
-
-
-def _single_regular_file(tar_bytes: bytes, limit: int) -> bytes:
-    try:
-        with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as tar:
-            members = tar.getmembers()
-            if len(members) != 1 or not members[0].isreg() or members[0].size > limit:
-                raise SandboxError("bundle export is not a single regular file", transient=False)
-            f = tar.extractfile(members[0])
-            if f is None:
-                raise SandboxError("bundle export is unreadable", transient=False)
-            data = f.read()
-    except (tarfile.TarError, EOFError, OSError) as exc:
-        raise SandboxError(f"bundle export is not a valid tar: {type(exc).__name__}", transient=False) from exc
-    if len(data) != members[0].size:
-        raise SandboxError("bundle export is truncated", transient=False)
-    return data
 
 
 def build_workspace_tar(src: Path, dest: Path, *, uid: int, gid: int, workspace_dir: str, home_dir: str) -> None:
@@ -544,8 +588,14 @@ class DockerSandbox:
         runner: ProcessRunner | None = None,
         env: Mapping[str, str] | None = None,
         clock: Callable[[], float] = time.time,
+        anthropic_api_key: SecretStr | None = None,
+        gateway_usage_sink: GatewayUsageSink | None = None,
     ) -> None:
         self.config = config
+        # Records the usage of a gateway Odin retires on its own (sweep, a leftover in ``create``)
+        # before it is removed (ADR-0016, review M3). The worker passes one that writes
+        # ``agent.usage`` events; without one the records are only logged.
+        self.gateway_usage_sink = gateway_usage_sink
         self.worker_id = worker_id
         self.runner = runner or SubprocessRunner()
         self.cli = DockerCli(config, self.runner, docker_env() if env is None else env)
@@ -558,9 +608,28 @@ class DockerSandbox:
             create_timeout=config.create_timeout_seconds,
             clock=clock,
         )
+        # Held only to hand to the per-run gateway container (ADR-0016); never to the sandbox.
+        self._anthropic_api_key = anthropic_api_key
+        self.gateways = (
+            LlmGateways(
+                self.cli,
+                config.gateway,
+                label_prefix=config.label_prefix,
+                create_timeout=config.create_timeout_seconds,
+                clock=clock,
+            )
+            if config.gateway is not None
+            else None
+        )
 
     def _create_argv(
-        self, name: str, task_id: int, profile: StackProfile, network: str | None = None, proxy: str | None = None
+        self,
+        name: str,
+        task_id: int,
+        profile: StackProfile,
+        network: str | None = None,
+        proxy: str | None = None,
+        gateway: str | None = None,
     ) -> list[str]:
         cfg = self.config
         argv = [
@@ -584,13 +653,28 @@ class DockerSandbox:
         ]  # fmt: skip
         if cfg.storage_size:
             argv.append(f"--storage-opt=size={cfg.storage_size}")
-        for key, value in {**profile.env, **self.networks.sandbox_env(proxy)}.items():
+        env = {**profile.env, **self.networks.sandbox_env(proxy, [gateway] if gateway else [])}
+        if gateway is not None and self.gateways is not None:
+            env.update(self.gateways.sandbox_env(gateway))  # base URL + a dummy key, never the real one
+        for key, value in env.items():
             argv += ["--env", f"{key}={value}"]
         argv += ["--entrypoint", "sleep", "--", profile.image, "infinity"]
         return argv
 
+    def _check_gateway_possible(self, spec: WorkspaceSpec) -> None:
+        if spec.llm_budget_usd is None:
+            return
+        if self.gateways is None:
+            raise SandboxInfraError("no LLM gateway is configured", transient=False)
+        if self.config.network.mode != "proxy":
+            # The gateway reaches the API through the egress proxy only (ADR-0016).
+            raise SandboxInfraError("the LLM gateway needs ODIN_SANDBOX_NETWORK_MODE=proxy", transient=False)
+        if self._anthropic_api_key is None or not self._anthropic_api_key.get_secret_value().strip():
+            raise SandboxInfraError("the LLM gateway needs ODIN_ANTHROPIC_API_KEY", transient=False)
+
     async def create(self, spec: WorkspaceSpec) -> DockerWorkspace:
         name = self.config.container_name(spec.task_id, spec.run_id)
+        self._check_gateway_possible(spec)
         if spec.overrides.image is not None and not IMAGE_RE.fullmatch(spec.overrides.image):
             raise SandboxError("invalid sandbox image reference", transient=False)
         try:
@@ -600,6 +684,7 @@ class DockerSandbox:
         created = False
         network: str | None = None
         proxy: str | None = None
+        gateway: str | None = None
         try:
             home = tmp / "home"
             home.mkdir()
@@ -629,19 +714,52 @@ class DockerSandbox:
                 home_dir=self.config.home_dir,
             )
             await self._remove_leftover(name)  # from a crashed run with the same name
+            if spec.llm_budget_usd is not None and self.gateways is not None:
+                # Its leftover gateway too (only if ours): it would keep the old run network alive.
+                # Its records are recorded first (they are this run id's earlier spend).
+                leftover = self.gateways.name(spec.task_id, spec.run_id)
+                if not await self.gateways.drain(
+                    leftover, sink=self.gateway_usage_sink, task_id=spec.task_id, run_id=spec.run_id
+                ):
+                    raise SandboxInfraError(f"leftover LLM gateway {leftover} could not be collected")
             created = True
             if self.config.network.mode != "open":
                 network = self.networks.run_network_name(spec.task_id, spec.run_id)
                 proxy = await self.networks.prepare_run_network(network, spec.task_id, int(self.clock()))
+            if spec.llm_budget_usd is not None:
+                assert self.gateways is not None and self._anthropic_api_key is not None  # _check_gateway_possible
+                if network is None or proxy is None:
+                    raise SandboxInfraError("the LLM gateway needs the run network and the egress proxy")
+                gateway = self.gateways.name(spec.task_id, spec.run_id)
+                await self.gateways.start(
+                    gateway,
+                    task_id=spec.task_id,
+                    network=network,
+                    proxy=proxy,
+                    proxy_port=self.config.network.proxy_port,
+                    budget_usd=spec.llm_budget_usd,
+                    api_key=self._anthropic_api_key,
+                    run_id=spec.run_id,
+                    sink=self.gateway_usage_sink,
+                )
             await self.cli.check(
                 "docker create",
-                self._create_argv(name, spec.task_id, profile, network, proxy),
+                self._create_argv(name, spec.task_id, profile, network, proxy, gateway),
                 timeout=self.config.create_timeout_seconds,
             )
             await self.cli.check("docker cp (workspace)", ["cp", "--archive", "-", f"{name}:/"], stdin=tar_path)
             await self.cli.check("docker start", ["start", name])
             ws = DockerWorkspace(
-                self.cli, name=name, clone=clone, profile=profile, networks=self.networks, network=network
+                self.cli,
+                name=name,
+                clone=clone,
+                profile=profile,
+                networks=self.networks,
+                network=network,
+                gateways=self.gateways,
+                gateway=gateway,
+                llm_budget_usd=spec.llm_budget_usd,
+                run_id=spec.run_id,
             )
             probe = await ws.exec("git --version", timeout=self.config.probe_timeout_seconds)
             if not probe.ok:
@@ -659,12 +777,15 @@ class DockerSandbox:
                 resumed=clone.resumed,
                 network_mode=self.config.network.mode,
                 proxy=proxy,
+                llm_gateway=gateway,
             )
             return ws
         except BaseException:
             if created:
                 try:
                     await self.cli.remove(name)
+                    if gateway is not None and self.gateways is not None:
+                        await self.gateways.remove(gateway)
                     if network is not None:
                         await self.networks.remove_run_network(network)
                 except SandboxError as exc:
@@ -688,26 +809,37 @@ class DockerSandbox:
     async def sweep(self, *, max_age_seconds: float | None = None) -> int:
         """Remove this label prefix's containers, then run networks, older than ``max_age_seconds``
         (default: config), then proxies that serve no run network and are older than the proxy
-        grace period. Objects without a parseable ``<prefix>.created`` label and the egress network
-        are left alone. A failed removal is logged and the sweep goes on. Returns how many objects
-        were removed."""
+        grace period. An LLM gateway is *drained* instead (stopped, its usage handed to
+        ``gateway_usage_sink``, then removed; kept if that fails, review M3). Objects without a
+        parseable ``<prefix>.created`` label and the egress network are left alone. A failed
+        removal is logged and the sweep goes on. Returns how many objects were removed."""
         max_age = self.config.max_age_seconds if max_age_seconds is None else max_age_seconds
         res = await self.cli.check(
             "docker ps",
             ["ps", "--all", "--filter", f"label={self.config.label('managed')}=true",
-             "--format", '{{.Names}}\t{{.Label "' + self.config.label("created") + '"}}'],
+             "--format", '{{.Names}}\t{{.Label "' + self.config.label("created") + '"}}\t{{.Label "'
+             + self.config.label("gateway") + '"}}'],
         )  # fmt: skip
         cutoff = self.clock() - max_age
         removed = 0
         for line in res.stdout.decode("utf-8", "replace").splitlines():
-            name, _, created = line.partition("\t")
+            name, _, rest = line.partition("\t")
+            created, _, is_gateway = rest.partition("\t")
+            name = name.strip()
             if not created.strip().isdigit() or int(created) > cutoff:
                 continue
             try:
-                await self.cli.remove(name.strip())
+                if is_gateway.strip() == "true":
+                    if self.gateways is None:
+                        log.warning("sandbox.sweep_gateway_skipped", container=name, reason="no gateway config")
+                        continue
+                    if not await self.gateways.drain(name, sink=self.gateway_usage_sink):
+                        continue
+                else:
+                    await self.cli.remove(name)
                 removed += 1
-            except SandboxInfraError as exc:
-                log.warning("sandbox.sweep_failed", container=name.strip(), error=str(exc))
+            except SandboxError as exc:
+                log.warning("sandbox.sweep_failed", container=name, error=str(exc))
         removed += await self.networks.sweep(cutoff)
         removed += await self.networks.sweep_proxies(self.clock())
         if removed:

@@ -19,6 +19,7 @@ These files explain *why* Odin is built the way it is. Read the relevant record 
 | [0013](0013-claude-context-validator.md) | Claude context validator: one structured call, hardened questions, classified errors, usage events | Accepted |
 | [0014](0014-docker-sandbox.md) | Docker sandbox: one hardened container per task run, cloned on the host, no secrets inside | Accepted |
 | [0015](0015-agent-readiness-gate.md) | Agent-readiness gate: no non-empty agent guide (`CLAUDE.md`/`AGENTS.md`), no task; zero tokens | Accepted |
+| [0016](0016-llm-gateway-and-budget.md) | Per-run LLM gateway holds the Anthropic key outside the sandbox; task budget metered in dollars | Accepted |
 
 ## Template
 

@@ -142,7 +142,9 @@ async def test_ready_path_opens_no_transaction_before_validator(
     task = await _claimed_task(client, session)
     gh = CountingGitHub(session)
     v = TxValidator(session, SUFFICIENT)
-    await run_context_validation(session, task, gh, v, settings)
+    # The worker passes the spend it read before the step (ADR-0016); without it the step would
+    # query it itself, which opens a transaction (only direct callers such as tests do that).
+    await run_context_validation(session, task, gh, v, settings, spent_usd=0.0)
     assert v.tx_open == [False]
     assert gh.tx_open_at == {"find_agent_docs": False, "get_issue_snapshot": False}
     await session.commit()

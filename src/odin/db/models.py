@@ -8,6 +8,7 @@ from sqlalchemy import (
     BigInteger,
     Boolean,
     DateTime,
+    Float,
     ForeignKey,
     Index,
     Integer,
@@ -53,6 +54,8 @@ class Repository(Base):
     sandbox_image: Mapped[str | None] = mapped_column(String(255), nullable=True, default=None)
     install_command: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
     test_command: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
+    # Per-task budget in US dollars (ADR-0016). None = ODIN_TASK_BUDGET_USD.
+    budget_usd: Mapped[float | None] = mapped_column(Float, nullable=True, default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
@@ -188,8 +191,9 @@ class Clarification(Base):
 
     kind: "question" (new or changed questions), "still_waiting" (a reply did not answer the
     open questions), "reminder" (no reply yet, scheduled nudge), "unsupported" (Odin won't work on
-    the issue) and "not_agent_ready" (the repo has no agent guide, ADR-0015); the last two are
-    history only, never read by the clarification or reminder logic.
+    the issue), "not_agent_ready" (the repo has no agent guide, ADR-0015) and "budget_exhausted"
+    (the task's budget is used up, ADR-0016); the last three are history only, never read by the
+    clarification or reminder logic.
     """
 
     __tablename__ = "clarifications"

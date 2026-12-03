@@ -309,6 +309,7 @@ def _usage(response: Message) -> AgentUsage:
         output_tokens=u.output_tokens,
         cache_creation_input_tokens=u.cache_creation_input_tokens or 0,
         cache_read_input_tokens=u.cache_read_input_tokens or 0,
+        cache_creation_1h_input_tokens=(u.cache_creation.ephemeral_1h_input_tokens or 0) if u.cache_creation else 0,
         stop_reason=response.stop_reason,
         request_id=response._request_id,
     )

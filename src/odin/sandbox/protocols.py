@@ -6,6 +6,7 @@ from typing import Protocol
 
 from odin.sandbox.clone import CloneSource
 from odin.sandbox.detect import SandboxOverrides, StackProfile
+from odin.sandbox.gateway import GatewayUsage
 
 
 @dataclass(frozen=True)
@@ -18,6 +19,9 @@ class WorkspaceSpec:
     default_branch: str
     source: CloneSource
     overrides: SandboxOverrides = field(default_factory=SandboxOverrides)
+    # Start the run's LLM gateway with this budget in US dollars (ADR-0016): the task's budget
+    # minus what it already spent. None = no gateway (no LLM access from the sandbox).
+    llm_budget_usd: float | None = None
 
 
 @dataclass(frozen=True)
@@ -84,8 +88,23 @@ class Workspace(Protocol):
         anything. The bundle's size is checked inside the container before it is copied out."""
         ...
 
+    @property
+    def llm_gateway(self) -> str | None:
+        """The run's LLM gateway container (``ANTHROPIC_BASE_URL`` host), None without one."""
+        ...
+
+    async def llm_usage(self) -> list[GatewayUsage]:
+        """Metered LLM requests made through the run's gateway so far (each with its dollar
+        cost); after ``destroy``, the records collected just before the gateway was removed.
+        Never an unknown spend as zero: records the gateway could not settle, or could not have
+        read, come back as conservative stand-ins (``estimated``, ``basis``: ``unsettled``,
+        or ``spend_unknown`` = the run's whole LLM budget). Each record carries ``run_id``/``seq``: reporting
+        it twice is harmless (``services.budget.record_usage``)."""
+        ...
+
     async def destroy(self) -> None:
-        """Remove the container. Idempotent; never raises for an already-removed container."""
+        """Remove the container (and the LLM gateway, after collecting its usage). Idempotent;
+        never raises for an already-removed container."""
         ...
 
 

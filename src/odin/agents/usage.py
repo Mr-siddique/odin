@@ -20,6 +20,8 @@ from typing import Any
 
 import structlog
 
+from odin.domain.pricing import TokenUsage
+
 log = structlog.get_logger()
 
 
@@ -31,11 +33,38 @@ class AgentUsage:
     output_tokens: int
     cache_creation_input_tokens: int = 0
     cache_read_input_tokens: int = 0
+    # The 1-hour-TTL part of ``cache_creation_input_tokens`` (priced higher), when known.
+    cache_creation_1h_input_tokens: int = 0
     stop_reason: str | None = None
     request_id: str | None = None
+    # Dollars (ADR-0016). None = not priced yet: the worker's sink prices it from ODIN_MODEL_PRICES
+    # before writing the event, so every new ``agent.usage`` event carries ``cost_usd``.
+    cost_usd: float | None = None
+    # The cost is a conservative estimate, not the API's usage (ADR-0016): a stream cut before its
+    # usage arrived (``conservative``), a stream that ended in an error event (``stream_error``), a
+    # gateway that died mid-request (``unsettled``), unreadable records (``spend_unknown``: the
+    # run's whole budget).
+    estimated: bool = False
+    estimate_basis: str | None = None
+    # LLM gateway records (ADR-0016): the run and the gateway's sequence number identify a record,
+    # so reporting it twice is harmless (``services.budget.record_usage`` skips what it has);
+    # ``basis`` is how its cost was established (``odin.sandbox.gateway`` constants). None for
+    # direct calls (the context validator).
+    run_id: str | None = None
+    seq: int | None = None
+    basis: str | None = None
 
     def as_payload(self) -> dict[str, Any]:
         return asdict(self)
+
+    def tokens(self) -> TokenUsage:
+        return TokenUsage(
+            input_tokens=self.input_tokens,
+            output_tokens=self.output_tokens,
+            cache_creation_input_tokens=self.cache_creation_input_tokens,
+            cache_creation_1h_input_tokens=self.cache_creation_1h_input_tokens,
+            cache_read_input_tokens=self.cache_read_input_tokens,
+        )
 
 
 UsageSink = Callable[[AgentUsage], Awaitable[None]]

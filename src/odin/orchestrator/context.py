@@ -16,11 +16,13 @@ from odin.agents.protocols import ContextValidator, ContextVerdict
 from odin.config import Settings
 from odin.db.models import Clarification, Task, utcnow
 from odin.domain.agent_docs import DEFAULT_COMMENT_TEMPLATE, ready_docs, render_comment_template
+from odin.domain.budget import budget_exhausted, render_budget_comment
 from odin.domain.states import TaskState
 from odin.domain.trust import is_trusted_commenter
 from odin.github.client import GitHubGateway, IssueSnapshot, RepoFile
 from odin.orchestrator.comments import CLARIFICATION_MARKER, comment_link, is_odin_identity
 from odin.orchestrator.reminders import schedule_reminders
+from odin.services.budget import budget_for, task_spend
 from odin.services.tasks import ensure_not_superseded, record_event, transition
 
 log = structlog.get_logger()
@@ -176,6 +178,15 @@ def render_not_agent_ready(settings: Settings, trigger_label: str) -> str:
     return f"{CLARIFICATION_MARKER}\n{text}"
 
 
+def render_budget_exhausted(settings: Settings, trigger_label: str, *, spent_usd: float, budget_usd: float) -> str:
+    """The budget-exhausted notice (ADR-0016): ``ODIN_BUDGET_EXHAUSTED_COMMENT`` or the built-in
+    text. Operator config and numbers only, no issue content."""
+    text = render_budget_comment(
+        settings.budget_comment_template(), spent_usd=spent_usd, budget_usd=budget_usd, label=code_span(trigger_label)
+    )
+    return f"{CLARIFICATION_MARKER}\n{text}"
+
+
 def render_still_waiting(link: str) -> str:
     return (
         f"{CLARIFICATION_MARKER}\nThanks for the reply. Odin re-read the whole issue, but the questions in "
@@ -213,8 +224,13 @@ async def run_context_validation(
     validator: ContextValidator,
     settings: Settings,
     now: datetime | None = None,
+    spent_usd: float | None = None,
 ) -> None:
     """Evaluate the *complete* latest issue context and move the task on. Caller commits.
+
+    ``spent_usd`` is the task's spend so far (the worker reads it before the step, ADR-0016); None
+    = query it here. A task whose budget is used up gets a comment and goes to BLOCKED without a
+    Claude call.
 
     If a trusted edit or reply lands while this runs, nothing is posted: right before the GitHub
     comment the task's committed version is re-read and ``TaskSuperseded`` raised if it moved
@@ -259,6 +275,26 @@ async def run_context_validation(
         # Recorded after the validator call: even ``session.add`` begins a session transaction,
         # and none may be open during the LLM call (ADR-0012 step rule).
         agent_docs_event = {"files": _doc_list(ready), "min_bytes": settings.agent_docs_min_bytes}
+
+    # Budget (product decision 15, ADR-0016): never start a paid call once the task's budget is
+    # used up. Checked after the (free) readiness gate, whose refusal is the more useful message.
+    if spent_usd is None:
+        spent_usd = await task_spend(session, task.id, settings.price_table())
+    budget = budget_for(settings, task.repository)
+    if budget_exhausted(budget, spent_usd):
+        body = render_budget_exhausted(settings, task.repository.trigger_label, spent_usd=spent_usd, budget_usd=budget)
+        await ensure_not_superseded(session, task.id, claimed_version)
+        comment_id = await github.create_issue_comment(task.repository.full_name, task.issue_number, body)
+        # History only: reminders and repeat detection read kind == "question" rows.
+        session.add(Clarification(task_id=task.id, kind="budget_exhausted", github_comment_id=comment_id, body=body))
+        record_event(
+            session,
+            task,
+            "budget.exhausted",
+            {"comment_id": comment_id, "spent_usd": round(spent_usd, 6), "budget_usd": budget, "step": "context"},
+        )
+        await transition(session, task, TaskState.BLOCKED, f"task budget exhausted (${spent_usd:.2f} of ${budget:.2f})")
+        return
 
     snapshot = trusted_view(await github.get_issue_snapshot(task.repository.full_name, task.issue_number), settings)
     verdict = await validator.evaluate(snapshot)

@@ -22,7 +22,7 @@ from datetime import UTC, datetime
 import httpx
 import structlog
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from odin.agents.claude_context import AnthropicConfigError, ClaudeContextValidator
 from odin.agents.protocols import ContextValidator
@@ -35,6 +35,7 @@ from odin.sandbox.clone import MIN_HOST_GIT
 from odin.sandbox.docker import DockerSandbox, SandboxConfig
 from odin.sandbox.errors import SandboxError
 from odin.worker.loop import Worker
+from odin.worker.runner import gateway_usage_recorder
 from odin.worker.steps import Step, WorkerDeps, app_github_resolver, default_steps
 
 log = structlog.get_logger()
@@ -115,14 +116,25 @@ async def warn_if_host_git_outdated(sandbox: DockerSandbox) -> tuple[int, int, i
     return version
 
 
-async def sweep_sandboxes(settings: Settings, worker_id: str, sandbox: DockerSandbox | None = None) -> int | None:
+async def sweep_sandboxes(
+    settings: Settings,
+    worker_id: str,
+    sandbox: DockerSandbox | None = None,
+    sessionmaker: async_sessionmaker[AsyncSession] | None = None,
+) -> int | None:
     """Remove leftover Odin sandbox containers older than ``sandbox_max_age_seconds`` (ADR-0014).
+    A leftover LLM gateway's usage is recorded as ``agent.usage`` events (through
+    ``sessionmaker``) before it is removed (ADR-0016).
 
     Never stops the worker from starting: without Docker, reminders and context validation must
     still run. Returns the number removed, or None if the sweep could not run."""
     if not settings.sandbox_sweep_on_start:
         return None
-    sandbox = sandbox or DockerSandbox(SandboxConfig.from_settings(settings), worker_id=worker_id)
+    sink = gateway_usage_recorder(sessionmaker, settings.price_table(), worker_id) if sessionmaker is not None else None
+    if sandbox is None:
+        sandbox = DockerSandbox(SandboxConfig.from_settings(settings), worker_id=worker_id, gateway_usage_sink=sink)
+    elif sink is not None:
+        sandbox.gateway_usage_sink = sink
     await warn_if_host_git_outdated(sandbox)
     try:
         return await sandbox.sweep()
@@ -184,8 +196,9 @@ async def _serve(
             deps = WorkerDeps(
                 settings=settings, github=app_github_resolver(auth, http), context_validator=context_validator
             )
-            worker = Worker(make_sessionmaker(engine), deps, worker_steps(deps))
-            await sweep_sandboxes(settings, worker.worker_id)
+            sessionmaker = make_sessionmaker(engine)
+            worker = Worker(sessionmaker, deps, worker_steps(deps))
+            await sweep_sandboxes(settings, worker.worker_id, sessionmaker=sessionmaker)
             if install_signal_handlers:
                 _install_signal_handlers(worker)
             if on_worker is not None:

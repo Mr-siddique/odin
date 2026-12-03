@@ -60,6 +60,9 @@ class StepContext:
     clock: Clock
     github: GitHubGateway | None
     context_validator: ContextValidator | None
+    # Dollars recorded for the task before this step (``agent.usage`` events, ADR-0016), read by the
+    # runner in its short read transaction. None when not computed (then the step queries it).
+    task_spend_usd: float | None = None
 
     def now(self) -> datetime:
         return self.clock()
@@ -93,7 +96,9 @@ async def validate_context_step(session: AsyncSession, task: Task, ctx: StepCont
         raise WorkerConfigError("context validation needs a GitHub client")
     if ctx.context_validator is None:
         raise WorkerConfigError("no ContextValidator is configured")
-    await run_context_validation(session, task, ctx.github, ctx.context_validator, ctx.settings, now=ctx.now())
+    await run_context_validation(
+        session, task, ctx.github, ctx.context_validator, ctx.settings, now=ctx.now(), spent_usd=ctx.task_spend_usd
+    )
 
 
 def default_steps() -> dict[TaskState, Step]:

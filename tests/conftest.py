@@ -24,10 +24,11 @@ from odin.main import create_app
 # Tests that exercise the sweep pass sandbox_sweep_on_start=True and a fake runner explicitly.
 os.environ["ODIN_SANDBOX_SWEEP_ON_START"] = "false"
 
-# Docker integration tests (test_sandbox_docker.py, test_qa_4.py; marker ``docker``) use this label
-# prefix, so they never touch the installation's real proxies, egress network or sandboxes
-# ("odin"). The session removes the test proxies, networks and helper containers at the end (the
-# test sandboxes remove themselves). The proxy image (odin-sandbox-proxy:trixie) is kept.
+# Docker integration tests (test_sandbox_docker.py, test_qa_4.py, test_gateway_docker.py; marker
+# ``docker``) use this label prefix, so they never touch the installation's real proxies, egress
+# network, gateways or sandboxes ("odin"). The session removes the test proxies, gateways, networks
+# and helper containers at the end (the test sandboxes remove themselves). The proxy and gateway
+# images (odin-sandbox-proxy:trixie, odin-llm-gateway:py3.12-trixie) are kept.
 DOCKER_TEST_PREFIX = "odintest"
 
 
@@ -47,7 +48,7 @@ def _remove_docker_test_objects() -> Iterator[None]:
     p = DOCKER_TEST_PREFIX
     if f"{p}-" not in docker("ps", "-a", "--format", "{{.Names}}") + docker("network", "ls", "--format", "{{.Name}}"):
         return
-    for label in (f"{p}.proxy=true", f"{p}.test=true"):
+    for label in (f"{p}.proxy=true", f"{p}.gateway=true", f"{p}.test=true"):
         ids = docker("ps", "-aq", "--filter", f"label={label}").split()
         if ids:
             docker("rm", "--force", "--volumes", *ids)

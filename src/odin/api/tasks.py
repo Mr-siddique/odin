@@ -19,17 +19,20 @@ router = APIRouter(dependencies=[Depends(require_api_token)], tags=["dashboard"]
 Session = Annotated[AsyncSession, Depends(get_session)]
 
 
-class RepositoryIn(BaseModel):
-    full_name: str
-    trigger_label: str = "agent"
-    default_branch: str = "main"
-    max_fix_iterations: int = 3
-    checks: dict[str, Any] = {}
+# GitHub's label name limit.
+MAX_LABEL_CHARS = 50
+
+
+class _RepositorySettings(BaseModel):
+    """Per-repository settings shared by create and update, with the same validation."""
+
     # Sandbox overrides (ADR-0014); None = auto-detect. Commands run with ``sh -c`` inside the
     # repository's container only, never on the host.
     sandbox_image: str | None = Field(default=None, max_length=255)
     install_command: str | None = Field(default=None, max_length=4000)
     test_command: str | None = Field(default=None, max_length=4000)
+    # Per-task budget in US dollars (ADR-0016); None = ODIN_TASK_BUDGET_USD.
+    budget_usd: float | None = Field(default=None, ge=0, le=10_000, allow_inf_nan=False)
 
     @field_validator("sandbox_image")
     @classmethod
@@ -49,11 +52,59 @@ class RepositoryIn(BaseModel):
         return v or None
 
 
-class RepositoryOut(RepositoryIn):
+def _check_label(v: str) -> str:
+    v = v.strip()
+    if not v or len(v) > MAX_LABEL_CHARS or any(ord(c) < 0x20 or ord(c) == 0x7F for c in v):
+        raise ValueError(f"trigger label must be 1-{MAX_LABEL_CHARS} printable characters")
+    return v
+
+
+class RepositoryIn(_RepositorySettings):
+    full_name: str
+    trigger_label: str = "agent"
+    default_branch: str = "main"
+    max_fix_iterations: int = 3
+    checks: dict[str, Any] = {}
+
+    @field_validator("trigger_label")
+    @classmethod
+    def _label(cls, v: str) -> str:
+        return _check_label(v)
+
+
+class RepositoryPatch(_RepositorySettings):
+    """``PATCH /api/repositories/{id}``: only the fields sent change; ``null`` clears an override
+    (back to auto-detection / ``ODIN_TASK_BUDGET_USD``). A new trigger label applies to label
+    events from then on; tasks already started keep running (ADR-0009)."""
+
+    model_config = ConfigDict(extra="forbid")
+    trigger_label: str | None = None
+
+    @field_validator("trigger_label")
+    @classmethod
+    def _label(cls, v: str | None) -> str:
+        if v is None:
+            raise ValueError("trigger label can't be null")
+        return _check_label(v)
+
+
+class RepositoryOut(BaseModel):
+    """What is stored, as stored: no input validators (a row written before a rule existed, e.g. a
+    legacy ``trigger_label`` or image reference, must still be listable, not a 500)."""
+
     model_config = ConfigDict(from_attributes=True)
     id: int
+    full_name: str
+    trigger_label: str
+    default_branch: str
+    max_fix_iterations: int
+    checks: dict[str, Any] = {}
     enabled: bool
     installation_id: int | None = None
+    sandbox_image: str | None = None
+    install_command: str | None = None
+    test_command: str | None = None
+    budget_usd: float | None = None
 
 
 class TaskSummary(BaseModel):
@@ -93,6 +144,17 @@ class TaskDetail(TaskSummary):
 async def create_repository(body: RepositoryIn, session: Session) -> Repository:
     repo = Repository(**body.model_dump())
     session.add(repo)
+    await session.commit()
+    return repo
+
+
+@router.patch("/repositories/{repo_id}", response_model=RepositoryOut)
+async def update_repository(repo_id: int, body: RepositoryPatch, session: Session) -> Repository:
+    repo = await session.get(Repository, repo_id)
+    if repo is None:
+        raise HTTPException(status_code=404, detail="repository not found")
+    for name, value in body.model_dump(exclude_unset=True).items():
+        setattr(repo, name, value)
     await session.commit()
     return repo
 

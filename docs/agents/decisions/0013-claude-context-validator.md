@@ -71,7 +71,7 @@ Agents translate SDK errors into the provider-neutral `agents/errors.AgentError(
 - The Protocol still returns only `ContextVerdict` (fakes unchanged). Usage travels on a side channel: `agents/usage.report_usage(AgentUsage)` after every billed call; the worker installs a per-step sink (a `ContextVar`, so concurrent steps never mix) that writes `TaskEvent(kind="agent.usage")` **in its own short transaction, immediately**. Payload: `role`, `model`, `input_tokens`, `output_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens`, `stop_reason`, `request_id`, plus the runner's `worker_id`/`state`/`claimed_version`.
 - Why immediately and separately: tokens are billed whether or not the step's result is kept. Writing in the step's session would lose them when the step fails (e.g. GitHub down after the call), is superseded or is cancelled.
 - Usage is reported for truncated and refused answers too. Without a sink (an orchestrator step called directly, as in unit tests) usage is only logged (`agent.usage`). A failing sink logs `agent.usage_not_recorded` and never fails the step.
-- No dollar cost is stored: prices change and differ per model and cache TTL; it is derivable from the token fields and `model`.
+- ~~No dollar cost is stored~~ Superseded by ADR-0016: every new `agent.usage` event carries `cost_usd` (priced by the worker's sink from `ODIN_MODEL_PRICES`) and `cache_creation_1h_input_tokens`; older events are priced on read.
 
 ## Alternatives considered
 - **`messages.parse(output_format=ContextVerdict)`**: neat, but hides `stop_reason` behind a validation error.

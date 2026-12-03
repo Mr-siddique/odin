@@ -15,6 +15,8 @@ from odin.domain.agent_docs import (
     normalize_doc_paths,
     worst_case_comment_length,
 )
+from odin.domain.budget import DEFAULT_BUDGET_COMMENT, check_budget_comment_template
+from odin.domain.pricing import ModelPrice, UnknownModelPrice, price_for
 
 # A docker image reference: no whitespace, never starting with '-' (so it is never read as a flag).
 IMAGE_PATTERN = r"^[a-z0-9][A-Za-z0-9._:/@-]{0,254}$"
@@ -57,6 +59,43 @@ DEFAULT_BLOCKED_CIDRS = (
     "fc00::/7",
     "fe80::/10",
 )
+
+
+# Model prices in US dollars per million tokens (ADR-0016). Source: the Anthropic pricing page
+# (platform.claude.com/docs/en/about-claude/pricing, fetched 2026-12-04) and the claude-api skill's
+# shared/models.md + shared/prompt-caching.md (cache writes 1.25x input for the 5-minute TTL, 2x for
+# 1 hour; cache reads 0.05x on these two models). Thinking is billed as output.
+DEFAULT_MODEL_PRICES: dict[str, dict[str, float]] = {
+    "claude-opus-5-5": {"input": 4.0, "output": 20.0, "cache_write_5m": 5.0, "cache_write_1h": 8.0, "cache_read": 0.2},
+    "claude-sonnet-5-5": {
+        "input": 2.0,
+        "output": 10.0,
+        "cache_write_5m": 2.5,
+        "cache_write_1h": 4.0,
+        "cache_read": 0.1,
+    },
+}
+# A model ID as sent to the Messages API.
+MODEL_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,99}$")
+# An ``anthropic-beta`` allowlist entry: an exact value, or a prefix ending in ``*``.
+BETA_PATTERN_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,99}\*?$")
+# Betas Claude Code needs for ordinary coding work (ADR-0016). Deliberately absent: server-side
+# MCP (``mcp-client-*``), Files API, code execution, skills and OAuth betas, and ``context-1m-*``
+# (a 1M-token prompt can cost several dollars on its own; add it to ODIN_GATEWAY_ALLOWED_BETAS to
+# enable it).
+DEFAULT_GATEWAY_BETAS = (
+    "claude-code-*",
+    "interleaved-thinking-*",
+    "context-management-*",
+    "effort-*",
+    "extended-cache-ttl-*",
+    "fine-grained-tool-streaming-*",
+    "token-efficient-tools-*",
+    "prompt-caching-scope-*",
+)
+# Tool ``type`` prefixes the gateway refuses: server tools billed outside token usage (the budget
+# could not see them) or that reach other systems from Anthropic's side.
+DEFAULT_GATEWAY_REFUSED_TOOLS = ("web_search", "web_fetch", "code_execution", "mcp_toolset", "computer")
 
 
 def memory_bytes(value: str) -> int:
@@ -145,7 +184,8 @@ class Settings(BaseSettings):
     # VALIDATING_CONTEXT step (startup warning) and such tasks wait. Never logged.
     anthropic_api_key: SecretStr = SecretStr("")
     # Passed explicitly so an ambient ANTHROPIC_BASE_URL can never redirect the key elsewhere.
-    anthropic_base_url: str = "https://api.anthropic.com"
+    # https only: the key travels to it (from the validator and from the LLM gateway, ADR-0016).
+    anthropic_base_url: str = Field(default="https://api.anthropic.com", pattern=r"^https://[^\s@/]+(/[^\s@]*)?$")
     # Per-request timeout. Requests are not streamed; keep context_max_tokens modest.
     anthropic_timeout_seconds: float = Field(default=600, gt=0)
     # SDK-level quick retries (connection errors, 408/409/429/5xx). The worker retries the whole
@@ -160,6 +200,75 @@ class Settings(BaseSettings):
     context_effort: Literal["low", "medium", "high"] = "medium"
     # Includes thinking tokens. A truncated answer BLOCKs the task, so leave headroom.
     context_max_tokens: int = Field(default=16000, ge=1024, le=32000)
+
+    # Budget (product decision 15, ADR-0016). Per task, across all agents (context validation,
+    # developer, QA, review), computed from ``agent.usage`` tokens and the prices below. A
+    # repository's ``budget_usd`` overrides it. 0 = no model call at all.
+    task_budget_usd: float = Field(default=1.0, ge=0, le=10_000)
+    # Prices per model, US dollars per million tokens (JSON object in the env var). Every model
+    # Odin may call (context model, developer models) must have one: startup fails otherwise.
+    # A dated snapshot ID (``<id>-YYYYMMDD``) uses its alias's price.
+    model_prices: dict[str, dict[str, float]] = Field(default_factory=lambda: dict(DEFAULT_MODEL_PRICES))
+    # Comment posted when a task's budget is used up (BLOCKED). Empty = the built-in text.
+    # Placeholders: {spent}, {budget} (dollars, two decimals), {label} (trigger label as a code span).
+    budget_exhausted_comment: str = ""
+
+    # Developer agent (product decisions 18/19; chunk 6b): Claude Code inside the sandbox, talking
+    # only to the per-run LLM gateway (ADR-0016).
+    developer_model: str = "claude-sonnet-5-5"
+    # Models the gateway lets the sandbox use (JSON list). Empty = only ``developer_model``.
+    developer_allowed_models: tuple[str, ...] = ()
+
+    # Per-run LLM gateway (ADR-0016). ``ODIN_GATEWAY_*``. One container per task run on the run's
+    # internal network; it holds the Anthropic key, forwards to ODIN_ANTHROPIC_BASE_URL (https)
+    # through the egress proxy and refuses requests once the run's budget is spent.
+    # Default: a local tag built from the bundled Dockerfile (``src/odin/gateway/Dockerfile``).
+    gateway_image: str = Field(default="odin-llm-gateway:py3.12-trixie", pattern=_IMAGE)
+    # Missing image: true = build it from the bundled Dockerfile; false = docker pull it.
+    gateway_build: bool = True
+    # Non-root uid/gid the gateway runs as; it owns the key file (0400).
+    gateway_uid: int = Field(default=10001, ge=1, le=65535)
+    gateway_gid: int = Field(default=10001, ge=1, le=65535)
+    gateway_port: int = Field(default=8080, ge=1024, le=65535)
+    gateway_memory: str = Field(default="256m", pattern=_MEMORY)
+    gateway_cpus: float = Field(default=1.0, gt=0, le=64)
+    gateway_pids_limit: int = Field(default=64, ge=16, le=65536)
+    gateway_ready_timeout_seconds: float = Field(default=30, gt=0, le=600)
+    # Metered requests forwarded at once. Each is admitted only if its worst-case cost fits what is
+    # left after the others' reservations, so more slots mean more parallelism, not more overshoot.
+    gateway_max_concurrent_requests: int = Field(default=1, ge=1, le=64)
+    # Requests of any kind the gateway handles at once, body reading
+    # included; the rest wait. With the body limit it bounds the gateway's memory (about
+    # open requests x 2 x body limit, plus one JSON parse): raise ODIN_GATEWAY_MEMORY with them.
+    gateway_max_open_requests: int = Field(default=4, ge=1, le=64)
+    # Request bodies larger than this are refused (413) before they are read. Claude Code's
+    # requests are a few MB at most with a 200k-token context.
+    gateway_max_request_bytes: int = Field(default=8 * 1024 * 1024, ge=1024, le=512 * 1024 * 1024)
+    # ``max_tokens`` above this is lowered to it: bounds what one (overshooting) response can cost.
+    gateway_max_output_tokens: int = Field(default=32000, ge=1024, le=256_000)
+    # ``max_tokens`` is never lowered below this to fit the budget: a smaller answer is useless to
+    # the agent, so the gateway answers 402 (over budget) instead. At most MAX_OUTPUT_TOKENS.
+    gateway_min_output_tokens: int = Field(default=2048, ge=1, le=256_000)
+    # ``retry-after`` of the gateway's retryable 503 (its count_tokens call failed, or in-flight
+    # requests did not settle in time). Claude Code stops retrying when this is above 60.
+    gateway_retry_after_seconds: int = Field(default=10, ge=1, le=60)
+    # How long a request that doesn't fit waits for in-flight requests to settle (only with
+    # ODIN_GATEWAY_MAX_CONCURRENT_REQUESTS > 1) before that retryable 503.
+    gateway_admission_timeout_seconds: float = Field(default=300, gt=0, le=3600)
+    # Log rotation of the gateway container (json-file driver ``max-size``/``max-file``); an empty
+    # size leaves the Docker daemon's default driver and options.
+    gateway_log_max_size: str = Field(default="10m", pattern=r"^([1-9][0-9]{0,5}[kmg])?$")
+    gateway_log_max_file: int = Field(default=3, ge=1, le=100)
+    # One upstream request (a long streamed answer included).
+    gateway_upstream_timeout_seconds: float = Field(default=900, gt=0, le=3600)
+    # After the sandbox hangs up mid-stream, the gateway keeps reading the API's stream (without
+    # relaying it) up to this long to learn the real usage; past it, the request is billed
+    # conservatively (input + max_tokens of output). Still bounded by the upstream timeout.
+    gateway_drain_timeout_seconds: float = Field(default=300, gt=0, le=3600)
+    # ``anthropic-beta`` values forwarded (JSON list; ``x-*`` = prefix). Others are stripped.
+    gateway_allowed_betas: tuple[str, ...] = DEFAULT_GATEWAY_BETAS
+    # Requests declaring a tool whose ``type`` starts with one of these are refused (JSON list).
+    gateway_refused_tool_types: tuple[str, ...] = DEFAULT_GATEWAY_REFUSED_TOOLS
 
     # Sandbox (ADR-0014). ``ODIN_SANDBOX_*``. One Docker container per task run; nothing from the
     # host (env, files, Docker socket, credentials) is passed in.
@@ -246,6 +355,10 @@ class Settings(BaseSettings):
     # older than this. A proxy is named after its configuration, so a settings change or a rebuilt
     # image starts a new proxy while the old one drains.
     sandbox_proxy_gc_grace_seconds: float = Field(default=3600, ge=0)
+    # Log rotation of the proxy container (json-file ``max-size``/``max-file``); an empty size
+    # leaves the Docker daemon's default. Applies to proxies created from then on.
+    sandbox_proxy_log_max_size: str = Field(default="10m", pattern=r"^([1-9][0-9]{0,5}[kmg])?$")
+    sandbox_proxy_log_max_file: int = Field(default=3, ge=1, le=100)
     # Per-stack images (each must contain git and /bin/sh) and default commands. A command left
     # unset uses the built-in default that adapts to the repo's markers (e.g. ``npm ci`` only
     # with a lockfile, ``./gradlew`` when present); an empty value means "no default command".
@@ -294,7 +407,77 @@ class Settings(BaseSettings):
             )
         return self
 
-    @field_validator("sandbox_memory", "sandbox_proxy_memory")
+    @field_validator("model_prices")
+    @classmethod
+    def _prices(cls, value: dict[str, dict[str, float]]) -> dict[str, dict[str, float]]:
+        for model, price in value.items():
+            if not MODEL_ID_RE.fullmatch(model):
+                raise ValueError(f"invalid model ID {model[:100]!r}")
+            ModelPrice.from_mapping(price)
+        return value
+
+    @field_validator("developer_model", "context_model")
+    @classmethod
+    def _model_id(cls, value: str) -> str:
+        if not MODEL_ID_RE.fullmatch(value):
+            raise ValueError("invalid model ID")
+        return value
+
+    @field_validator("developer_allowed_models")
+    @classmethod
+    def _model_ids(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        if any(not MODEL_ID_RE.fullmatch(v) for v in value):
+            raise ValueError("invalid model ID")
+        return tuple(dict.fromkeys(value))
+
+    @field_validator("gateway_allowed_betas")
+    @classmethod
+    def _betas(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        if any(not BETA_PATTERN_RE.fullmatch(v) for v in value):
+            raise ValueError("beta entries are lowercase names, optionally ending in *")
+        return value
+
+    @field_validator("gateway_refused_tool_types")
+    @classmethod
+    def _tool_types(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        if any(not re.fullmatch(r"^[a-z][a-z0-9_]{0,63}$", v) for v in value):
+            raise ValueError("tool type prefixes are lowercase names")
+        return value
+
+    @field_validator("budget_exhausted_comment")
+    @classmethod
+    def _budget_comment(cls, value: str) -> str:
+        return check_budget_comment_template(value)
+
+    @model_validator(mode="after")
+    def _models_priced(self) -> "Settings":
+        if self.developer_allowed_models and self.developer_model not in self.developer_allowed_models:
+            raise ValueError("ODIN_DEVELOPER_MODEL must be one of ODIN_DEVELOPER_ALLOWED_MODELS")
+        prices = self.price_table()
+        for model in (self.context_model, *self.developer_models()):
+            try:
+                price_for(model, prices)
+            except UnknownModelPrice:
+                raise ValueError(f"ODIN_MODEL_PRICES has no price for {model}") from None
+        return self
+
+    @model_validator(mode="after")
+    def _gateway_output_floor(self) -> "Settings":
+        if self.gateway_min_output_tokens > self.gateway_max_output_tokens:
+            raise ValueError("ODIN_GATEWAY_MIN_OUTPUT_TOKENS must not exceed ODIN_GATEWAY_MAX_OUTPUT_TOKENS")
+        return self
+
+    def price_table(self) -> dict[str, ModelPrice]:
+        return {m: ModelPrice.from_mapping(p) for m, p in self.model_prices.items()}
+
+    def developer_models(self) -> tuple[str, ...]:
+        """Models the LLM gateway allows (``developer_allowed_models``, else the developer model)."""
+        return self.developer_allowed_models or (self.developer_model,)
+
+    def budget_comment_template(self) -> str:
+        return self.budget_exhausted_comment if self.budget_exhausted_comment.strip() else DEFAULT_BUDGET_COMMENT
+
+    @field_validator("sandbox_memory", "sandbox_proxy_memory", "gateway_memory")
     @classmethod
     def _memory_floor(cls, value: str) -> str:
         if memory_bytes(value) < MIN_MEMORY_BYTES:

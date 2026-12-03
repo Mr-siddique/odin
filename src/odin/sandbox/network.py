@@ -74,6 +74,10 @@ class NetworkConfig:
     proxy_max_filedescriptors: int
     proxy_ready_timeout_seconds: float
     proxy_gc_grace_seconds: float
+    # json-file log rotation of the proxy (``--log-opt max-size/max-file``); "" = Docker's default.
+    # Applies to proxies created from then on (a running proxy keeps its log options).
+    proxy_log_max_size: str = ""
+    proxy_log_max_file: int = 3
 
     @classmethod
     def from_settings(cls, settings: Settings) -> "NetworkConfig":
@@ -93,7 +97,17 @@ class NetworkConfig:
             proxy_max_filedescriptors=settings.sandbox_proxy_max_filedescriptors,
             proxy_ready_timeout_seconds=settings.sandbox_proxy_ready_timeout_seconds,
             proxy_gc_grace_seconds=settings.sandbox_proxy_gc_grace_seconds,
+            proxy_log_max_size=settings.sandbox_proxy_log_max_size,
+            proxy_log_max_file=settings.sandbox_proxy_log_max_file,
         )
+
+
+def log_opts(max_size: str, max_file: int) -> list[str]:
+    """``docker create`` flags for a rotated json-file log (a chatty container can't fill the
+    Docker host's disk); none when ``max_size`` is empty (the daemon's default driver)."""
+    if not max_size:
+        return []
+    return ["--log-driver=json-file", f"--log-opt=max-size={max_size}", f"--log-opt=max-file={max_file}"]
 
 
 def _has_gateway(ipam_config_json: bytes) -> bool:
@@ -178,23 +192,25 @@ def render_squid_config(cfg: NetworkConfig) -> str:
     return "\n".join(lines) + "\n"
 
 
-def proxy_env(proxy_host: str, port: int) -> dict[str, str]:
+def proxy_env(proxy_host: str, port: int, no_proxy: Sequence[str] = ()) -> dict[str, str]:
     """Environment that points the usual tools at the proxy: curl/git/pip/npm/go read the
     ``*_proxy`` variables; JVM tools (Gradle, the Maven wrapper) read the system properties, and
     Maven's resolver only uses them with ``aether.connector.http.useSystemProperties``."""
     url = f"http://{proxy_host}:{port}"
+    bypass = ",".join([_NO_PROXY, *no_proxy])
+    java_bypass = "|".join(["localhost", "127.0.0.1", *no_proxy])
     java = (
         f"-Dhttp.proxyHost={proxy_host} -Dhttp.proxyPort={port} "
         f"-Dhttps.proxyHost={proxy_host} -Dhttps.proxyPort={port} "
-        "-Dhttp.nonProxyHosts=localhost|127.0.0.1 -Daether.connector.http.useSystemProperties=true"
+        f"-Dhttp.nonProxyHosts={java_bypass} -Daether.connector.http.useSystemProperties=true"
     )
     return {
         "HTTP_PROXY": url,
         "HTTPS_PROXY": url,
         "http_proxy": url,
         "https_proxy": url,
-        "NO_PROXY": _NO_PROXY,
-        "no_proxy": _NO_PROXY,
+        "NO_PROXY": bypass,
+        "no_proxy": bypass,
         "JAVA_TOOL_OPTIONS": java,
     }
 
@@ -228,6 +244,45 @@ def _missing(res: ProcResult) -> bool:
 
 
 _IMAGE_ID_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
+async def image_id(cli: _Docker, image: str) -> str | None:
+    """The local image's ID, None if it is missing."""
+    res = await cli.run(["image", "inspect", "--format", "{{.Id}}", image])
+    if res.returncode != 0:
+        if _missing(res):
+            return None
+        raise SandboxInfraError(f"docker image inspect failed (exit {res.returncode}): {_err(res)}")
+    found = res.stdout.decode("utf-8", "replace").strip()
+    if not _IMAGE_ID_RE.fullmatch(found):
+        raise SandboxInfraError(f"unexpected image ID for {image}: {found[:80]!r}")
+    return found
+
+
+async def ensure_image(
+    cli: _Docker, image: str, *, build: bool, dockerfile: Callable[[], bytes], timeout: float, what: str
+) -> str:
+    """The ID of ``image``. A missing image is built from ``dockerfile()`` (sent on stdin: no build
+    context, no host path) when ``build`` is true, else pulled."""
+    found = await image_id(cli, image)
+    if found is not None:
+        return found
+    if build:
+        log.info("sandbox.image_build", image=image, what=what)
+        res = await cli.run(["build", "--pull", "--tag", image, "-"], stdin=dockerfile(), timeout=timeout)
+        how = "could not be built from the bundled Dockerfile"
+    else:
+        res = await cli.run(["pull", image], timeout=timeout)
+        how = "could not be pulled"
+    if res.returncode != 0 or res.timed_out:
+        raise SandboxInfraError(
+            f"{what} image {image} is missing and {how} "
+            f"(exit {res.returncode}{', timed out' if res.timed_out else ''}): {_err(res)}"
+        )
+    found = await image_id(cli, image)
+    if found is None:
+        raise SandboxInfraError(f"{what} image {image} is still missing after build/pull")
+    return found
 
 
 @dataclass(frozen=True)
@@ -276,8 +331,10 @@ class SandboxNetworks:
     def proxy_name(self, config_hash: str) -> str:
         return self.proxy_prefix + config_hash
 
-    def sandbox_env(self, proxy: str | None) -> dict[str, str]:
-        return proxy_env(proxy, self.cfg.proxy_port) if self.cfg.mode == "proxy" and proxy else {}
+    def sandbox_env(self, proxy: str | None, no_proxy: Sequence[str] = ()) -> dict[str, str]:
+        """Proxy variables for a sandbox; ``no_proxy`` hosts (the run's LLM gateway) are reached
+        directly on the run network, never through the proxy."""
+        return proxy_env(proxy, self.cfg.proxy_port, no_proxy) if self.cfg.mode == "proxy" and proxy else {}
 
     async def get_label(self, kind: str, name: str, label: str) -> str | None:
         """The value of ``label`` on container/network ``name`` ("" if unset); None if ``name``
@@ -414,37 +471,14 @@ class SandboxNetworks:
 
     async def _ensure_image(self) -> str:
         """The proxy image's ID, building (bundled Dockerfile) or pulling the image if missing."""
-        image = self.cfg.proxy_image
-        image_id = await self._image_id(image)
-        if image_id is None:
-            if self.cfg.proxy_build:
-                log.info("sandbox.proxy_image_build", image=image)
-                res = await self.cli.run(["build", "--pull", "--tag", image, "-"], stdin=proxy_dockerfile(),
-                                         timeout=self.create_timeout)  # fmt: skip
-                what = "could not be built from the bundled Dockerfile"
-            else:
-                res = await self.cli.run(["pull", image], timeout=self.create_timeout)
-                what = "could not be pulled"
-            if res.returncode != 0 or res.timed_out:
-                raise SandboxInfraError(
-                    f"sandbox proxy image {image} is missing and {what} "
-                    f"(exit {res.returncode}{', timed out' if res.timed_out else ''}): {_err(res)}"
-                )
-            image_id = await self._image_id(image)
-            if image_id is None:
-                raise SandboxInfraError(f"sandbox proxy image {image} is still missing after build/pull")
-        return image_id
-
-    async def _image_id(self, image: str) -> str | None:
-        res = await self.cli.run(["image", "inspect", "--format", "{{.Id}}", image])
-        if res.returncode != 0:
-            if _missing(res):
-                return None
-            raise SandboxInfraError(f"docker image inspect failed (exit {res.returncode}): {_err(res)}")
-        image_id = res.stdout.decode("utf-8", "replace").strip()
-        if not _IMAGE_ID_RE.fullmatch(image_id):
-            raise SandboxInfraError(f"unexpected image ID for {image}: {image_id[:80]!r}")
-        return image_id
+        return await ensure_image(
+            self.cli,
+            self.cfg.proxy_image,
+            build=self.cfg.proxy_build,
+            dockerfile=proxy_dockerfile,
+            timeout=self.create_timeout,
+            what="sandbox proxy",
+        )
 
     async def _proxy_state(self, name: str) -> _ProxyState | None:
         fmt = '{{.Id}}\t{{index .Config.Labels "' + self.label("proxy") + '"}}\t{{.State.Status}}'
@@ -494,6 +528,7 @@ class SandboxNetworks:
             # (IPv6 forwarding is left alone: its sysctl is missing on hosts with IPv6 disabled.)
             "--sysctl=net.ipv4.ip_forward=0",
             "--restart=unless-stopped",
+            *log_opts(cfg.proxy_log_max_size, cfg.proxy_log_max_file),
             "--network", self.egress_name,
             "--entrypoint", PROXY_BINARY,
             "--", image_id,
