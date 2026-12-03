@@ -1,6 +1,6 @@
 # 0012. Worker: DB-as-queue with leases, classified failures, cooperative interruption
 
-- Status: Accepted for the core (chunk 3b, implemented in `src/odin/worker/`); chunk 3c (process loop, CLI, reminders) pending
+- Status: Accepted. Core built in chunk 3b; process loop, CLI and reminder job built in chunk 3c (`src/odin/worker/loop.py`, `cli.py`, `reminders.py`)
 - Date: 2026-12-02
 
 ## Context
@@ -69,6 +69,8 @@ A registry maps `TaskState` to an async callable `(session, task, ctx) -> None`.
 | `app_pause_seconds` | 300 |
 | `poll_seconds` (3c) | 2 |
 | `concurrency` (3c) | 4 |
+| `shutdown_grace_seconds` (3c) | 30 |
+| `reminder_interval_seconds` (3c) | 60 |
 
 ### Review hardening (chunk 3b)
 - The commit-time lease release is also guarded by `version`, so a superseded step's writes never commit even if the step didn't touch its `tasks` row.
@@ -76,7 +78,34 @@ A registry maps `TaskState` to an async callable `(session, task, ctx) -> None`.
 - `run_claimed` never raises for bookkeeping errors: it returns `BOOKKEEPING_FAILED` and leaves the lease to **expire** rather than releasing it. A deterministic failure then gets a natural backoff instead of a hot loop of re-claims and LLM calls.
 - Only `InvalidRepoName` (a bad `full_name`) is a permanent `ValueError`; other parse errors are transient.
 - A trusted reply or issue edit that bumps `context_revision` without a transition also resets `attempts` and `not_before`.
-- Open for chunk 3c: lease times use the worker's clock, so hosts with skewed clocks shorten each other's leases. Consider the database `now()`.
+- Clock skew: resolved in chunk 3c (below).
+
+### Process loop and CLI (chunk 3c)
+- `odin-worker` (`worker/cli.py:main`) builds per process: settings, logging (same `configure_logging` as the API), engine and sessionmaker, **one** shared `httpx.AsyncClient` (passed to `GitHubAppAuth.from_settings(..., http=)` and to `app_github_resolver`), and `WorkerDeps`. Worker id: `hostname:pid:random`.
+- **Fail fast** (exit code 2): the GitHub App is not configured (no issuer or unreadable/invalid key; the message names the setting, never key material), or the clock check fails (below).
+- **Only steps whose dependencies exist are registered** (`worker_steps`). No `ContextValidator` yet → `VALIDATING_CONTEXT` is not registered (warning `worker.step_disabled` at startup). Otherwise every such task would raise `WorkerConfigError` → APP_PAUSED and stall the whole worker, reminders included. Those tasks simply wait until a worker with a validator runs.
+- `Worker.run()` (`worker/loop.py`):
+  - runs up to `worker_concurrency` steps; it claims only when a slot is free (a claimed task waiting for a slot would burn its lease);
+  - nothing claimable → sleeps `worker_poll_seconds`, interruptible by shutdown;
+  - any exception from `claim_next`, a crashed `run_claimed` task or the reminder job is logged with the traceback (`worker.loop_error`, `worker.run_crashed`, `worker.reminders_crashed`); a loop error backs off 5 s; only shutdown stops the loop;
+  - `RunResult.pause_seconds` (APP_PAUSED) or a reminder tick's `pause_seconds` → no new claims and no reminder ticks until then (`worker.paused`); in-flight steps continue;
+  - the reminder job runs every `worker_reminder_interval_seconds` as its own task, outside the step slots (while every slot is busy the loop still wakes each poll interval to start it).
+- **Shutdown**: SIGTERM/SIGINT → `request_shutdown()`: stop claiming, wait up to `worker_shutdown_grace_seconds` for in-flight steps (and a running reminder tick), then cancel them; `run_claimed` releases its lease (shielded) on cancellation. Then the http client is closed and the engine disposed. A **second** signal cancels the main task: in-flight steps are cancelled at once (leases still released), including when it arrives during the grace-period drain (the usual case). Cancelled work gets the grace period clamped to 0.5–5 s to unwind (`CANCEL_WAIT_*_SECONDS`); a step still running after that (one that swallows `CancelledError`) is logged as `worker.cancel_timed_out` (error), counted in `Worker.abandoned`, and abandoned; its lease expires normally. `run()` then returns, but the *process* would still hang: `asyncio.run`'s exit cancels and waits for every remaining task without a bound. So `cli.main` drives the loop with `asyncio.Runner` and, if any step was abandoned, logs `worker.exit_abandoned`, flushes logs and calls `os._exit(code)` before the runner closes (code 1 if the stop was otherwise clean, so a supervisor can see a step got stuck). By then `serve` has already closed the http client and disposed the engine under the abandoned task; that task dies with the process.
+- The reminder job checks `stopping` between reminders, so a shutdown does not start new POSTs; cancellation before a POST hands that reminder back (ADR-0008).
+- **Settings are validated** (pydantic bounds): `lease`, `poll`, `reminder_interval`, `backoff_base`, `backoff_cap`, `app_pause` > 0; `concurrency`, `max_attempts` ≥ 1; `shutdown_grace` ≥ 0. A zero poll would spin against the DB; a negative grace breaks `asyncio.wait`.
+- Clock and sleep are injectable; tests never wait in real time for polls or pauses.
+
+### Clock skew (decided in chunk 3c)
+Leases and `not_before` keep using the **worker's** clock; we did not switch claim/renew to the database `now()`. Reasons: every lease and backoff test injects the clock, SQLite's `CURRENT_TIMESTAMP` has a different text format and second precision from what SQLAlchemy stores (comparisons would be wrong), and the risk is bounded by a cheap check instead:
+- At startup the worker compares its clock with `SELECT CURRENT_TIMESTAMP`, using the midpoint of readings taken just before and after the query (after connecting, so connection setup is not counted as skew). Above **`worker_lease_seconds / 6`** (50 s by default) it refuses to start (`worker.clock_skew`, critical, exit 2); above 5 s it warns. If the check itself fails (DB blip) it logs and starts anyway.
+- Why lease/6: a lease is renewed every third of its length, so by its holder's clock it always has ≥ 2/3 left. Two workers each within lease/6 of the DB are within lease/3 of each other, leaving a lease/3 margin for slow heartbeats before one could see the other's live lease as expired.
+- Not covered: drift *after* startup. Hosts must run NTP; restart picks it up.
+
+### `retry_after` cap
+Already capped: `domain/backoff.retry_delay_seconds` returns `min(cap, max(retry_after, exponential))`, so a huge `Retry-After` / `x-ratelimit-reset` never schedules more than `worker_backoff_cap_seconds` (1 h). The reminder job uses the same function.
+
+### Reminder job (chunk 3c; ADR-0008 "Delivery")
+`worker/reminders.run_reminders` sends due reminders at most once each, with version-neutral Core UPDATEs (like the lease columns). Details in ADR-0008.
 
 ## Alternatives considered
 - **Hold `FOR UPDATE` for the whole step.** Rejected: it keeps a transaction open across LLM calls, and webhooks would block on the row.
@@ -85,5 +114,6 @@ A registry maps `TaskState` to an async callable `(session, task, ctx) -> None`.
 
 ## Consequences
 - A worker that crashes holds its tasks only until its lease expires.
+- A worker that is cancelled mid-step after the grace period leaves no partial commit; its task is claimable again at once (lease released).
 - Every step must be idempotent enough to run again after a crash mid-step. The chunk 4+ steps must use the deterministic branch (G4) and check for existing comments and PRs.
 - App-wide auth failures pause the whole worker instead of marking every task BLOCKED.

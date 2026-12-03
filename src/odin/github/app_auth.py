@@ -159,7 +159,9 @@ class GitHubAppAuth:
         self._failures: dict[int, tuple[int, GitHubAppAuthError]] = {}
 
     @classmethod
-    def from_settings(cls, settings: Settings) -> "GitHubAppAuth":
+    def from_settings(cls, settings: Settings, *, http: httpx.AsyncClient | None = None) -> "GitHubAppAuth":
+        """Build from ``ODIN_GITHUB_APP_*``. Pass ``http`` to share one client per process (the
+        caller then owns and closes it)."""
         issuer = (settings.github_app_client_id or settings.github_app_id).strip()
         if not issuer:
             raise GitHubAppAuthError("Set ODIN_GITHUB_APP_CLIENT_ID (preferred) or ODIN_GITHUB_APP_ID")
@@ -176,7 +178,7 @@ class GitHubAppAuth:
                 f"ODIN_GITHUB_APP_PRIVATE_KEY_PATH: cannot read {path} ({type(exc).__name__})"
             ) from None
         _load_rsa_key(pem, source=f"ODIN_GITHUB_APP_PRIVATE_KEY_PATH ({path})")
-        return cls(issuer=issuer, private_key_pem=pem, api_url=settings.github_api_url)
+        return cls(issuer=issuer, private_key_pem=pem, api_url=settings.github_api_url, http=http)
 
     @property
     def api_url(self) -> str:

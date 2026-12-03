@@ -2,7 +2,7 @@
 
 from functools import lru_cache
 
-from pydantic import SecretStr
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -43,19 +43,24 @@ class Settings(BaseSettings):
     default_trigger_label: str = "agent"
     default_max_fix_iterations: int = 3
 
-    # Worker (ADR-0012). ``ODIN_WORKER_*``.
+    # Worker (ADR-0012). ``ODIN_WORKER_*``. Bounds are validated at startup: zero or negative
+    # values would make the loop spin, never drain, or retry without delay.
     # A claimed task's lease; the heartbeat renews it every third of this.
-    worker_lease_seconds: float = 300
+    worker_lease_seconds: float = Field(default=300, gt=0)
     # Consecutive transient failures of one step before the task moves to FAILED.
-    worker_max_attempts: int = 8
+    worker_max_attempts: int = Field(default=8, ge=1)
     # Retry backoff: base * 2**(attempts-1), at least GitHub's retry_after, at most the cap.
-    worker_backoff_base_seconds: float = 30
-    worker_backoff_cap_seconds: float = 3600
+    worker_backoff_base_seconds: float = Field(default=30, gt=0)
+    worker_backoff_cap_seconds: float = Field(default=3600, gt=0)
     # How long to stop claiming after an App-wide GitHub auth failure.
-    worker_app_pause_seconds: float = 300
+    worker_app_pause_seconds: float = Field(default=300, gt=0)
     # Process loop (chunk 3c).
-    worker_poll_seconds: float = 2
-    worker_concurrency: int = 4
+    worker_poll_seconds: float = Field(default=2, gt=0)
+    worker_concurrency: int = Field(default=4, ge=1)
+    # On SIGTERM/SIGINT: how long in-flight steps may finish before they are cancelled.
+    worker_shutdown_grace_seconds: float = Field(default=30, ge=0)
+    # How often the worker looks for due clarification reminders (ADR-0008).
+    worker_reminder_interval_seconds: float = Field(default=60, gt=0)
 
     def is_own_app(self, app_id: object) -> bool:
         """True only if ``app_id`` is this App's numeric ID (``github_app_id`` set and numeric)."""

@@ -4,6 +4,7 @@ from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import flag_modified
 
 from odin.db.models import Task, TaskEvent, TaskTransition
 from odin.domain.states import ACTIVE_STATES, TaskState, ensure_transition
@@ -17,7 +18,10 @@ async def transition(
     session.add(TaskTransition(task_id=task.id, from_state=task.state, to_state=to_state, reason=reason, actor=actor))
     if task.state is TaskState.WAITING_FOR_CONTEXT:
         # Reminders only exist while waiting; re-entering WAITING schedules a fresh series.
+        # Force the write: the reminder job's version-neutral UPDATEs may have set a value after
+        # this session loaded NULL, and an unchanged attribute would otherwise not be flushed.
         task.next_reminder_at = None
+        flag_modified(task, "next_reminder_at")
     # Retry bookkeeping belongs to one step (ADR-0012): a new state gets a fresh budget and is
     # claimable at once. The worker re-writes attempts/last_error after moving a task to FAILED.
     reset_retry_budget(task)
@@ -30,6 +34,11 @@ def reset_retry_budget(task: Task) -> None:
     task.attempts = 0
     task.not_before = None
     task.last_error = None
+    # Force the write: the reminder job counts its retries in these columns with version-neutral
+    # Core UPDATEs (ADR-0008), which this session may not have seen; an attribute set to the value
+    # it loaded would otherwise be left out of the UPDATE and the stale count would survive.
+    for column in ("attempts", "not_before", "last_error"):
+        flag_modified(task, column)
 
 
 def record_event(session: AsyncSession, task: Task, kind: str, payload: dict[str, Any] | None = None) -> None:

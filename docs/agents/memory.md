@@ -2,7 +2,7 @@
 
 Living notes for anyone (human or agent) picking up work. Update this in the same change as the work. Keep it short and current: delete entries that are no longer true rather than appending contradictions.
 
-_Last updated: 2026-12-02_
+_Last updated: 2026-12-03_
 
 ## Current state
 
@@ -14,20 +14,13 @@ _Last updated: 2026-12-02_
 - Context-validation step: posts focused clarifications, suppresses identical repeats and re-evaluates the full history after a reply. Spec scenarios B, C and D are covered by tests.
 - DB models for tasks, transitions, events, clarifications, approvals, findings and webhook deliveries, plus Alembic migration `0001`.
 - Dashboard read API under `/api` (bearer token).
+- Worker (ADR-0012): DB-as-queue with leases (`worker/leases.py`), `run_claimed` with heartbeat, cooperative cancellation and classified outcomes (`worker/runner.py`, `outcomes.py`), migration `0003`. Process loop `worker/loop.Worker` (concurrency, poll, pause on APP_PAUSED, graceful shutdown) and CLI `odin-worker` (`worker/cli.py`: one shared httpx client, fail fast without App config or with clock skew > lease/6, registers only steps whose dependencies exist).
+- Reminder job (ADR-0008 "Delivery"): `worker/reminders.run_reminders`, at most once per reminder via a compare-and-set Core UPDATE committed before the POST; version-neutral; transient → handed back with capped backoff, permanent → series stopped, 401 → worker pause.
 - GitHub App auth (ADR-0010): `github/app_auth.py` signs RS256 App JWTs and caches installation tokens per installation (refresh with <5 min left, one request per installation under concurrency). `GitHubClient(auth, installation_id)` sends the installation token and retries once on 401. `Repository.installation_id` (migration `0002`) is learned from each webhook's `installation.id`; `intake.record_installation` writes it once per delivery; `services/github_access.client_for` treats it as a cache (looks it up via `GET /repos/{o}/{r}/installation` when missing, re-resolves once on a 404 token exchange). `GitHubAppAuthError` carries `status_code`, `transient` and `retry_after` (rate-limit reset only used on rate-limit responses); waiters on a failed token exchange share the failure (generation counter). `GitHubClient` refuses any URL outside `api_url` (scheme/host/port, path boundary, no userinfo, no redirects), so the token never leaves GitHub. A 401 invalidates the cached token only if it is still the token that failed. Odin's own comments are detected by `performed_via_github_app.id == ODIN_GITHUB_APP_ID`, the bot login, or `CLARIFICATION_MARKER` (`orchestrator/comments.is_odin_authored`). `ODIN_GITHUB_TOKEN` is gone.
 
 **Not built yet** (rough order)
-1. **Worker process loop** (chunk 3c; the core is built in `src/odin/worker/`, ADR-0012). The worker core picks up tasks in actionable states (`VALIDATING_CONTEXT`, `READY_TO_START`, `FIXING`, …) and runs the orchestrator steps. Intended design: DB-as-queue with `SELECT … FOR UPDATE SKIP LOCKED` (see ADR-0003).
-   Built for it in chunk 3a: `services/github_access.client_for` and classified auth errors. The worker must map `transient` errors to backoff (honouring `retry_after`) and non-transient ones (e.g. 404 = App not installed) to `BLOCKED`.
-   Worker design rules from the chunk 3a review:
-   - A 401 from the token exchange or lookup (App JWT rejected: wrong issuer, revoked key, clock skew) and config errors (`status_code is None and not transient`) are **App-wide**: alert loudly and pause, don't BLOCK each task one by one.
-   - Classify errors from normal REST calls with `github/errors.classify_response(exc.response, now=...)`; `GitHubClient` still raises `httpx.HTTPStatusError`.
-   - Cap `retry_after` (e.g. 1 hour) before scheduling a retry.
-   - Call `client_for` in a short transaction and commit before long agent work: its flush updates the `repositories` row and holds that lock until commit. Share one `httpx.AsyncClient` per worker process.
-   - Concurrent `client_for` calls on a stale id each do their own lookup (a few extra GETs). This is acceptable.
-   - `find_repo_installation` raises `ValueError` (not `GitHubAppAuthError`) for a malformed `full_name`; treat it as permanent.
-1a. **Reminder job**: periodically run `due_reminder_tasks` and `send_reminder_if_due` (ADR-0008).
-2. **Concrete `ContextValidator`** (LLM-backed). Only the Protocol exists.
+1. ~~Worker process loop and reminder job~~: done in chunk 3c (see "Built"). Steps for `READY_TO_START`, `IMPLEMENTING`, `FIXING`, … arrive with chunks 4+.
+2. **Concrete `ContextValidator`** (LLM-backed). Only the Protocol exists. Until it exists, `odin-worker` does **not** register `VALIDATING_CONTEXT` (startup warning), so labelled tasks sit in that state; only reminders run. Wire it into `worker/cli.serve(context_validator=...)`.
 3. **Isolated workspace**: clone the target repo into a sandbox (container) per task, with no host credentials (G6).
 4. Developer, QA and Reviewer implementations, plus the fix loop with iteration counting.
 5. GitHub client methods for branches, pushes and PR creation. PR creation must call the gate (G2).
@@ -47,6 +40,12 @@ _Last updated: 2026-12-02_
 - Worker tests must not use the in-memory `StaticPool` fixture: it shares one connection between sessions, so the heartbeat's commit would also commit the step's pending writes. Use a file-backed SQLite database with `NullPool` (the worker test files do this).
 - `ix_tasks_claim` differs by dialect: Postgres uses `not_before NULLS FIRST, id` (so the claim query can use the index), and SQLite rejects `NULLS FIRST` in an index. `models.py` declares both, with `ddl_if` and `info={"dialect": ...}`, and `migrations/env.py` has an `include_object` filter that compares only the current dialect's index. Without the filter, `alembic check` gives random results.
 - Migration `0001` was regenerated on 2026-12-02, before any deploy. From now on, add new migrations instead of editing `0001`.
+- Any background write to a `tasks` row that is not a business change (leases, reminder bookkeeping) must be a Core UPDATE that pins `updated_at`, never an ORM change: an ORM write bumps `Task.version`, which makes a concurrent webhook's commit raise `StaleDataError` (the route 500s) and makes `is_superseded` cancel a running step.
+- Reminder bookkeeping after a claim must match the claim's series (`last_prompted_at`), not just `(state, reminders_sent)`: a new series reaches the same `n` again (ABA). And an ORM assignment equal to the loaded value is not flushed; `transition()` uses `flag_modified` so a background Core UPDATE made after the load is still overwritten.
+- A GitHub write that failed is only "not sent" when it provably never reached GitHub (connect errors, token errors, 4xx). A timeout after sending, a 5xx or an unreadable response may mean it was created: never retry such a write blindly (`worker.reminders.sent_nothing`). Chunk 4+ PR/branch steps must check for the existing object instead.
+- While `WAITING_FOR_CONTEXT`, `Task.attempts` / `last_error` belong to the reminder job (consecutive pre-send failures); no step runs in that state.
+- Don't register a step whose dependency is missing: it raises `WorkerConfigError` → APP_PAUSED and stalls the whole worker, reminders included (`worker/cli.worker_steps`).
+- `Worker` takes an injectable `clock` and `sleep`; tests advance a fake clock in the sleep instead of waiting. The full-slots wait and the shutdown grace still use real time, so tests keep those tiny.
 
 ## Product decisions (2026-12-02)
 
@@ -66,9 +65,14 @@ _Last updated: 2026-12-02_
 4. What counts as a "substantial" fix iteration (§8)? For now, every fix commit counts.
 5. Is ADR-0008's reading of "1d–2d–4d" (reminders only when there is no reply) right?
 6. If a PR Odin opened is closed without merging, the task stays `PR_CREATED` and re-triggering is ignored. Should Odin listen for `pull_request.closed` and allow a fresh run? (Needs the `pull_request` webhook event.)
+7. When a reminder hits a permanent GitHub error (404/403), the series stops and the task waits silently in `WAITING_FOR_CONTEXT`. Should it move to `BLOCKED` instead so someone notices?
 
 ## Session log
 
+- 2026-12-03: Chunk 3c committed after a focused re-review. Last fixes: `reset_retry_budget` force-writes `attempts`/`not_before`/`last_error` (`flag_modified`), so a reminder retry count written after a webhook loaded the task can't survive the transition (review N1); `odin-worker` exits 1 when it had to abandon a stuck step (N2).
+- 2026-12-03: Chunk 3c senior-review fixes: ambiguous reminder POST failures (read timeout, 5xx, unreadable response) consume the reminder instead of handing it back (H1); `cli.main` hard-exits with `os._exit` when a step was abandoned (M1); pre-send reminder retries back off exponentially via `Task.attempts` and stop after `worker_max_attempts`, no event per retry (M2); reminder job honours shutdown, stop event only when matched, clock check midpoint, dead code removed (L1-L5). ADR-0008/0012 updated.
+- 2026-12-03: Chunk 3c QA fixes: reminder claims carry `last_prompted_at` as series identity (stale claim could post a duplicate in a new series, ABA); `transition()` forces `next_reminder_at = NULL` (`flag_modified`); second signal during the drain cancels in-flight work; cancellation wait is bounded; worker settings validated. ADR-0008/0012 updated.
+- 2026-12-03: Chunk 3c (worker process loop, `odin-worker` CLI, reminder job) built by the dev agent. Clock skew: startup check instead of DB `now()`; reminder delivery at most once. ADR-0012 and ADR-0008 updated. No schema change.
 - 2026-12-02: Chunk 3b (worker core: leases, run_claimed, failure classification, migration 0003) built with dev, QA and a fresh senior reviewer. The review's high finding (a superseded step's writes could commit) is fixed with a version-guarded lease release. ADR-0012.
 - 2026-12-02: Chunk 3a (GitHub access for the worker: error classification, single-flight on failure, installation-id lookup) built with dev, QA and a fresh senior reviewer. ADR-0011.
 - 2026-12-02: Chunk 2 (`/odin` trigger) built with dev, QA and two senior-review rounds. Owner decisions: insiders only start work; re-trigger resumes BLOCKED, ignores PR_CREATED. Review fixes: savepoint race handling, a GitHub-accurate parser made linear-time (a crafted comment took 7.4 s), template-applied labels from outsiders ignored.

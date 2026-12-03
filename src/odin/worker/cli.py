@@ -1,0 +1,191 @@
+"""``odin-worker``: the worker process entry point (ADR-0012, chunk 3c).
+
+Builds, once per process: settings, logging, the engine and sessionmaker, ONE shared
+``httpx.AsyncClient``, ``GitHubAppAuth`` and the ``WorkerDeps``; then runs the ``Worker`` loop until
+SIGTERM / SIGINT. A second signal cancels in-flight steps at once (leases are still released).
+If a step ignores cancellation, the worker abandons it and ``main`` ends the process with
+``os._exit`` instead of letting ``asyncio`` wait for it forever (its lease then expires).
+
+Startup fails fast (exit code 2, no secrets logged) when the GitHub App is not configured or the
+worker's clock is too far from the database's (leases use the worker's clock).
+"""
+
+import asyncio
+import logging
+import os
+import signal
+import sys
+from collections.abc import Callable
+from datetime import UTC, datetime
+
+import httpx
+import structlog
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncEngine
+
+from odin.agents.protocols import ContextValidator
+from odin.config import Settings, get_settings
+from odin.db.session import make_engine, make_sessionmaker
+from odin.domain.states import TaskState
+from odin.github.app_auth import GitHubAppAuth, GitHubAppAuthError
+from odin.logging import configure_logging
+from odin.worker.loop import Worker
+from odin.worker.steps import Step, WorkerDeps, app_github_resolver, default_steps
+
+log = structlog.get_logger()
+
+EXIT_CONFIG = 2
+# Above this, warn: clocks should be NTP-synced to well under a second.
+CLOCK_SKEW_WARN_SECONDS = 5.0
+
+
+def worker_steps(deps: WorkerDeps) -> dict[TaskState, Step]:
+    """The default steps whose dependencies exist. A step that would only ever raise
+    ``WorkerConfigError`` (App-wide → pause) must not be registered: it would stall every task,
+    reminders included. Its tasks simply wait until a worker that has the dependency runs."""
+    steps = default_steps()
+    if deps.context_validator is None and steps.pop(TaskState.VALIDATING_CONTEXT, None) is not None:
+        log.warning("worker.step_disabled", state=TaskState.VALIDATING_CONTEXT.value, reason="no ContextValidator")
+    if deps.github is None:
+        for state in [s for s, step in steps.items() if step.needs_github]:
+            del steps[state]
+            log.warning("worker.step_disabled", state=state.value, reason="no GitHub resolver")
+    return steps
+
+
+def max_clock_skew_seconds(settings: Settings) -> float:
+    """A lease is renewed every third of its length, so it always has >= 2/3 left by its holder's
+    clock. Two workers each within lease/6 of the database are within lease/3 of each other, which
+    leaves a lease/3 margin for slow heartbeats before one could steal the other's live lease."""
+    return settings.worker_lease_seconds / 6
+
+
+async def clock_skew_seconds(engine: AsyncEngine, now: datetime | None = None) -> float:
+    """Worker clock minus database clock, in seconds (positive = the worker is ahead).
+
+    Without ``now`` (tests inject it), the worker clock is the midpoint of readings taken just
+    before and after the query, once connected, so connection setup never looks like skew."""
+    async with engine.connect() as conn:
+        before = datetime.now(UTC)
+        raw: object = (await conn.execute(text("SELECT CURRENT_TIMESTAMP"))).scalar_one()
+        after = datetime.now(UTC)
+    if now is None:
+        now = before + (after - before) / 2
+    if isinstance(raw, str):  # SQLite: 'YYYY-MM-DD HH:MM:SS' in UTC
+        raw = datetime.fromisoformat(raw)
+    if not isinstance(raw, datetime):
+        raise TypeError(f"unexpected CURRENT_TIMESTAMP type {type(raw).__name__}")
+    db_now = raw
+    if db_now.tzinfo is None:
+        db_now = db_now.replace(tzinfo=UTC)
+    return (now - db_now).total_seconds()
+
+
+async def check_clock(engine: AsyncEngine, settings: Settings, now: datetime | None = None) -> bool:
+    """False (refuse to start) if the worker's clock is more than ``max_clock_skew_seconds`` off."""
+    try:
+        skew = await clock_skew_seconds(engine, now)
+    except Exception:
+        log.warning("worker.clock_check_failed", exc_info=True)
+        return True  # the loop backs off on DB errors; don't refuse to start over a blip
+    limit = max_clock_skew_seconds(settings)
+    if abs(skew) > limit:
+        log.critical("worker.clock_skew", skew_seconds=round(skew, 3), limit_seconds=limit)
+        return False
+    if abs(skew) > CLOCK_SKEW_WARN_SECONDS:
+        log.warning("worker.clock_skew", skew_seconds=round(skew, 3), limit_seconds=limit)
+    return True
+
+
+async def serve(
+    settings: Settings,
+    *,
+    context_validator: ContextValidator | None = None,
+    install_signal_handlers: bool = True,
+    on_worker: Callable[[Worker], None] | None = None,
+) -> int:
+    """Run the worker until shut down. Returns the process exit code.
+
+    ``on_worker`` is called with the Worker before it starts (tests use it to stop it)."""
+    http = httpx.AsyncClient(timeout=30.0)
+    try:
+        try:
+            auth = GitHubAppAuth.from_settings(settings, http=http)
+        except GitHubAppAuthError as exc:
+            # Messages name the setting or path, never key material (G6).
+            log.critical("worker.github_app_not_configured", error=str(exc))
+            return EXIT_CONFIG
+        engine = make_engine(settings.database_url)
+        try:
+            if not await check_clock(engine, settings):
+                return EXIT_CONFIG
+            deps = WorkerDeps(
+                settings=settings, github=app_github_resolver(auth, http), context_validator=context_validator
+            )
+            worker = Worker(make_sessionmaker(engine), deps, worker_steps(deps))
+            if install_signal_handlers:
+                _install_signal_handlers(worker)
+            if on_worker is not None:
+                on_worker(worker)
+            try:
+                await worker.run()
+            finally:
+                if install_signal_handlers:
+                    _remove_signal_handlers()
+        finally:
+            await engine.dispose()
+    finally:
+        await http.aclose()
+    return 0
+
+
+_SIGNALS = (signal.SIGTERM, signal.SIGINT)
+
+
+def _install_signal_handlers(worker: Worker) -> None:
+    loop = asyncio.get_running_loop()
+    main_task = asyncio.current_task()
+
+    def on_signal(signame: str) -> None:
+        if not worker.stopping:
+            log.info("worker.signal", signal=signame, action="graceful shutdown")
+            worker.request_shutdown()
+        elif main_task is not None:
+            log.warning("worker.signal", signal=signame, action="cancel in-flight steps now")
+            main_task.cancel()
+
+    for sig in _SIGNALS:
+        loop.add_signal_handler(sig, on_signal, sig.name)
+
+
+def _remove_signal_handlers() -> None:
+    loop = asyncio.get_running_loop()
+    for sig in _SIGNALS:
+        loop.remove_signal_handler(sig)
+
+
+def main() -> None:
+    settings = get_settings()
+    configure_logging(settings.log_level)
+    workers: list[Worker] = []
+    # asyncio.Runner rather than asyncio.run: on close it cancels every remaining task and waits
+    # for them without a bound, so with an abandoned step we must exit before it closes.
+    with asyncio.Runner() as runner:
+        try:
+            code = runner.run(serve(settings, on_worker=workers.append))
+        except (KeyboardInterrupt, asyncio.CancelledError):
+            code = 130
+        if any(w.abandoned for w in workers):
+            # Nonzero even after a graceful stop, so a supervisor can tell a stuck step happened.
+            code = code or 1
+            log.error("worker.exit_abandoned", abandoned=sum(w.abandoned for w in workers), code=code)
+            _hard_exit(code)
+    raise SystemExit(code)
+
+
+def _hard_exit(code: int) -> None:
+    """Flush logs and end the process now, without waiting for abandoned tasks."""
+    logging.shutdown()
+    for stream in (sys.stdout, sys.stderr):
+        stream.flush()
+    os._exit(code)
