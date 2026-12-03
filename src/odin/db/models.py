@@ -188,7 +188,8 @@ class Clarification(Base):
 
     kind: "question" (new or changed questions), "still_waiting" (a reply did not answer the
     open questions), "reminder" (no reply yet, scheduled nudge), "unsupported" (Odin won't work on
-    the issue; history only, never read by the clarification logic).
+    the issue) and "not_agent_ready" (the repo has no agent guide, ADR-0015); the last two are
+    history only, never read by the clarification or reminder logic.
     """
 
     __tablename__ = "clarifications"

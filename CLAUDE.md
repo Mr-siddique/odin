@@ -18,6 +18,7 @@ The product spec is [project.md](project.md). This file is the router; read only
 | PR creation, approvals, SHAs | guardrails G2, [ADR-0005](docs/agents/decisions/0005-same-sha-pr-gate.md) | `src/odin/domain/gates.py` | `tests/test_domain.py` |
 | Webhooks, intake, dedup | guardrails G3/G4, [ADR-0003](docs/agents/decisions/0003-idempotent-intake.md) | `src/odin/api/webhooks.py`, `src/odin/services/intake.py` | `tests/test_intake_and_context.py` |
 | Context validation / clarifications | spec §4, guardrails G5, [ADR-0007](docs/agents/decisions/0007-trusted-commenters.md) | `src/odin/orchestrator/context.py`, `src/odin/domain/trust.py` | `tests/test_intake_and_context.py` |
+| Agent-readiness gate (agent guide required) | [ADR-0015](docs/agents/decisions/0015-agent-readiness-gate.md) | `src/odin/domain/agent_docs.py`, `src/odin/orchestrator/context.py`, `github/client.find_agent_docs` | `tests/test_agent_readiness.py`, `tests/test_qa_readiness.py` |
 | Reminders / waiting for context | [ADR-0008](docs/agents/decisions/0008-clarification-reminders.md) | `src/odin/orchestrator/reminders.py` | `tests/test_reminders.py` |
 | Issue edited mid-run, worker interruption | guardrails G8, [ADR-0006](docs/agents/decisions/0006-mid-run-issue-edits.md) | `src/odin/services/intake.py`, `services/tasks.is_superseded` | `tests/test_intake_and_context.py` |
 | Agent roles (dev / QA / reviewer) | [ADR-0004](docs/agents/decisions/0004-agent-protocols.md) | `src/odin/agents/protocols.py` | — |

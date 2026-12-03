@@ -15,9 +15,10 @@ from odin.agents.errors import AgentOutputError
 from odin.agents.protocols import ContextValidator, ContextVerdict
 from odin.config import Settings
 from odin.db.models import Clarification, Task, utcnow
+from odin.domain.agent_docs import DEFAULT_COMMENT_TEMPLATE, ready_docs, render_comment_template
 from odin.domain.states import TaskState
 from odin.domain.trust import is_trusted_commenter
-from odin.github.client import GitHubGateway, IssueSnapshot
+from odin.github.client import GitHubGateway, IssueSnapshot, RepoFile
 from odin.orchestrator.comments import CLARIFICATION_MARKER, comment_link, is_odin_identity
 from odin.orchestrator.reminders import schedule_reminders
 from odin.services.tasks import ensure_not_superseded, record_event, transition
@@ -138,22 +139,41 @@ def unsupported_reason_for(verdict: ContextVerdict) -> str:
     return _escape(reason) if reason else UNSUPPORTED_FALLBACK_REASON
 
 
+def code_span(text: str) -> str:
+    """Operator config (a label, a file path) as one inline code span, shown verbatim.
+
+    Only whitespace is collapsed (one line). CommonMark: a code span opened by N backticks may
+    contain shorter runs, so the fence is one longer than the longest run, padded if it has any."""
+    text = " ".join(text.split())
+    fence = "`" * (max((len(run) for run in re.findall(r"`+", text)), default=0) + 1)
+    pad = " " if "`" in text else ""
+    return f"{fence}{pad}{text}{pad}{fence}"
+
+
 def render_unsupported(reason: str, trigger_label: str) -> str:
     """``reason`` must come from ``unsupported_reason_for``. One visible line. A plain edit does not
     resume a BLOCKED task (only a re-trigger does, ADR-0010), so the retry hint names the label.
     ``/odin`` is deliberately not mentioned: Odin's comments must never look like a command."""
-    # Operator config, not issue text: only whitespace is collapsed (one line), everything else is
-    # shown verbatim because intake matches the label exactly. Applying a label needs triage access
-    # (an outside issue author can't), hence "a maintainer" (ADR-0010).
-    # CommonMark: a code span opened by N backticks may contain shorter runs; pad if it has any.
-    label = " ".join(trigger_label.split())
-    fence = "`" * (max((len(run) for run in re.findall(r"`+", label)), default=0) + 1)
-    pad = " " if "`" in label else ""
+    # The label is shown verbatim because intake matches it exactly. Applying a label needs triage
+    # access (an outside issue author can't), hence "a maintainer" (ADR-0010).
     return (
         f"{CLARIFICATION_MARKER}\nOdin can't work on this issue: {reason}. If it is a code change, edit the "
-        f"issue to describe it; a maintainer can then remove and re-add the {fence}{pad}{label}{pad}{fence} label "
+        f"issue to describe it; a maintainer can then remove and re-add the {code_span(trigger_label)} label "
         "to try again."
     )
+
+
+def render_not_agent_ready(settings: Settings, trigger_label: str) -> str:
+    """The agent-readiness refusal (ADR-0015): ``ODIN_AGENT_DOCS_COMMENT`` or the built-in text,
+    filled with the accepted paths and the label as code spans. Operator config only, no issue or
+    repository content. Like every Odin comment it starts with ``CLARIFICATION_MARKER``."""
+    paths = [code_span(p) for p in settings.agent_docs_files]
+    files = paths[0] if len(paths) == 1 else ", ".join(paths[:-1]) + " or " + paths[-1]
+    template = settings.agent_docs_comment if settings.agent_docs_comment.strip() else DEFAULT_COMMENT_TEMPLATE
+    text = render_comment_template(
+        template, files=files, label=code_span(trigger_label), min_bytes=settings.agent_docs_min_bytes
+    )
+    return f"{CLARIFICATION_MARKER}\n{text}"
 
 
 def render_still_waiting(link: str) -> str:
@@ -161,6 +181,10 @@ def render_still_waiting(link: str) -> str:
         f"{CLARIFICATION_MARKER}\nThanks for the reply. Odin re-read the whole issue, but the questions in "
         f"[this comment]({link}) are still open. Odin will continue as soon as they are answered."
     )
+
+
+def _doc_list(files: list[RepoFile]) -> list[dict[str, object]]:
+    return [{"path": f.path, "size": f.size} for f in files]
 
 
 def trusted_view(snapshot: IssueSnapshot, settings: Settings) -> IssueSnapshot:
@@ -208,9 +232,38 @@ async def run_context_validation(
     if session.is_modified(task):
         raise ValueError(f"task {task.id} has unflushed changes; context validation needs a clean task")
     claimed_version = task.version
+    agent_docs_event: dict[str, object] | None = None
+
+    # Agent-readiness gate (product decision 14, ADR-0015): zero tokens, so before the validator.
+    # Runs on every evaluation (re-trigger, reply, edit): a guide deleted later is caught too.
+    if settings.agent_docs_required:
+        found = await github.find_agent_docs(
+            task.repository.full_name, settings.agent_docs_files, min_bytes=settings.agent_docs_min_bytes
+        )
+        ready = ready_docs(found, settings.agent_docs_min_bytes)
+        if not ready:
+            body = render_not_agent_ready(settings, task.repository.trigger_label)
+            await ensure_not_superseded(session, task.id, claimed_version)
+            comment_id = await github.create_issue_comment(task.repository.full_name, task.issue_number, body)
+            # History only: reminders and repeat detection read kind == "question" rows.
+            session.add(Clarification(task_id=task.id, kind="not_agent_ready", github_comment_id=comment_id, body=body))
+            record_event(
+                session,
+                task,
+                "context.not_agent_ready_posted",
+                {"comment_id": comment_id, "found": _doc_list(found), "min_bytes": settings.agent_docs_min_bytes},
+            )
+            await transition(session, task, TaskState.BLOCKED, "repository has no agent guide")
+            return
+        # Chunk 6 (developer agent) reads these first. Sizes only; no content is downloaded.
+        # Recorded after the validator call: even ``session.add`` begins a session transaction,
+        # and none may be open during the LLM call (ADR-0012 step rule).
+        agent_docs_event = {"files": _doc_list(ready), "min_bytes": settings.agent_docs_min_bytes}
 
     snapshot = trusted_view(await github.get_issue_snapshot(task.repository.full_name, task.issue_number), settings)
     verdict = await validator.evaluate(snapshot)
+    if agent_docs_event is not None:
+        record_event(session, task, "context.agent_docs", agent_docs_event)
     record_event(session, task, "context.verdict", verdict.model_dump())
 
     if verdict.issue_type == "unsupported":

@@ -5,8 +5,16 @@ import re
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from odin.domain.agent_docs import (
+    DEFAULT_COMMENT_TEMPLATE,
+    MAX_RENDERED_COMMENT_CHARS,
+    check_comment_template,
+    normalize_doc_paths,
+    worst_case_comment_length,
+)
 
 # A docker image reference: no whitespace, never starting with '-' (so it is never read as a flag).
 IMAGE_PATTERN = r"^[a-z0-9][A-Za-z0-9._:/@-]{0,254}$"
@@ -97,6 +105,22 @@ class Settings(BaseSettings):
     # Per-repository defaults (overridable on each Repository row).
     default_trigger_label: str = "agent"
     default_max_fix_iterations: int = 3
+
+    # Agent-readiness gate (product decision 14, ADR-0015). Before the (paid) context validator,
+    # Odin checks the target repo's default branch for an agent guide via the GitHub contents API;
+    # without one it posts an explanatory comment and BLOCKs the task. False = no check and no
+    # GitHub call at all (no ``context.agent_docs`` event either).
+    agent_docs_required: bool = True
+    # Paths relative to the repo root (JSON list in the env var). The file name matches ignoring
+    # case, directories exactly; only regular files count (not directories, symlinks, submodules).
+    # One contents-API listing per distinct directory (plus the root), so keep the list short.
+    agent_docs_files: tuple[str, ...] = ("CLAUDE.md", "AGENTS.md", "AGENT.md", ".claude/CLAUDE.md")
+    # A file smaller than this does not count (an empty or stub guide). At least 1.
+    agent_docs_min_bytes: int = Field(default=200, ge=1, le=1_000_000)
+    # Refusal comment template. Empty = the built-in text (domain.agent_docs.DEFAULT_COMMENT_TEMPLATE).
+    # Placeholders: {files} (the accepted paths as code spans), {label} (the trigger label as a code
+    # span), {min_bytes}; {{ and }} for literal braces. Anything else is rejected at startup.
+    agent_docs_comment: str = ""
 
     # Worker (ADR-0012). ``ODIN_WORKER_*``. Bounds are validated at startup: zero or negative
     # values would make the loop spin, never drain, or retry without delay.
@@ -247,6 +271,28 @@ class Settings(BaseSettings):
     sandbox_test_node: str | None = None
     sandbox_test_react_native: str | None = None
     sandbox_test_generic: str | None = None
+
+    @field_validator("agent_docs_files")
+    @classmethod
+    def _agent_doc_paths(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        return normalize_doc_paths(value)
+
+    @field_validator("agent_docs_comment")
+    @classmethod
+    def _agent_docs_comment(cls, value: str) -> str:
+        return check_comment_template(value)
+
+    @model_validator(mode="after")
+    def _agent_docs_configured(self) -> "Settings":
+        if self.agent_docs_required and not self.agent_docs_files:
+            raise ValueError("ODIN_AGENT_DOCS_FILES needs at least one path while ODIN_AGENT_DOCS_REQUIRED is true")
+        template = self.agent_docs_comment if self.agent_docs_comment.strip() else DEFAULT_COMMENT_TEMPLATE
+        if worst_case_comment_length(template, self.agent_docs_files) > MAX_RENDERED_COMMENT_CHARS:
+            raise ValueError(
+                "ODIN_AGENT_DOCS_COMMENT rendered with ODIN_AGENT_DOCS_FILES can exceed GitHub's comment "
+                f"limit ({MAX_RENDERED_COMMENT_CHARS} characters)"
+            )
+        return self
 
     @field_validator("sandbox_memory", "sandbox_proxy_memory")
     @classmethod

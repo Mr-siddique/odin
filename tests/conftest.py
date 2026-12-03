@@ -4,10 +4,11 @@ import json
 import os
 import shutil
 import subprocess
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Iterator, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
+import httpx
 import pytest
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
@@ -16,7 +17,7 @@ from sqlalchemy.pool import StaticPool
 
 from odin.config import Settings
 from odin.db.models import Base, Repository
-from odin.github.client import IssueComment, IssueSnapshot
+from odin.github.client import IssueComment, IssueSnapshot, RepoFile, group_doc_paths, match_doc_entries
 from odin.main import create_app
 
 # Hermetic: odin-worker's startup sandbox sweep would call the real docker CLI (ADR-0014).
@@ -161,11 +162,33 @@ def comment_payload(
     }
 
 
+# A ready repository by default: a root CLAUDE.md comfortably above the minimum size (ADR-0015).
+DEFAULT_REPO_TREE: dict[str, list[dict[str, Any]]] = {"": [{"name": "CLAUDE.md", "type": "file", "size": 4096}]}
+
+
 class FakeGitHub:
-    def __init__(self, body: str = "Fix the cart issue.") -> None:
+    def __init__(self, body: str = "Fix the cart issue.", tree: dict[str, Any] | None = None) -> None:
         self.body = body
         self.comments: list[IssueComment] = []
         self.posted: list[str] = []
+        # Contents-API listings by directory ("" = root). A missing directory 404s; a root that
+        # is missing raises the same HTTPStatusError the real client would.
+        self.tree: dict[str, Any] = dict(DEFAULT_REPO_TREE if tree is None else tree)
+        self.contents_calls: list[str] = []
+
+    async def find_agent_docs(self, repo_full_name: str, paths: Sequence[str], *, min_bytes: int = 1) -> list[RepoFile]:
+        found: list[RepoFile] = []
+        for directory, configured in group_doc_paths(paths).items():
+            if directory and any(f.size >= min_bytes for f in found):
+                break  # same early stop as the real client (QA-R2)
+            self.contents_calls.append(directory)
+            if directory not in self.tree:
+                if directory:
+                    continue
+                req = httpx.Request("GET", f"https://api.github.com/repos/{repo_full_name}/contents")
+                raise httpx.HTTPStatusError("404", request=req, response=httpx.Response(404, request=req))
+            found.extend(match_doc_entries(directory, configured, self.tree[directory]))
+        return found
 
     async def get_issue_snapshot(self, repo_full_name: str, number: int) -> IssueSnapshot:
         return IssueSnapshot(

@@ -683,6 +683,8 @@ class FakeGitHubHttp:
             )
         if method == "GET" and path == "/repos/acme/shop/issues/7/comments":
             return httpx.Response(200, json=[])
+        if method == "GET" and path == "/repos/acme/shop/contents":  # agent-readiness gate (ADR-0015)
+            return httpx.Response(200, json=[{"name": "AGENTS.md", "path": "AGENTS.md", "type": "file", "size": 900}])
         if method == "POST" and path == "/repos/acme/shop/issues/7/comments":
             self.posted.append(json.loads(request.content)["body"])
             return httpx.Response(201, json={"id": 555})

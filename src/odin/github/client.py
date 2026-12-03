@@ -1,10 +1,11 @@
 """Thin GitHub REST client. Everything else depends on the ``GitHubGateway`` protocol so
 tests can use a fake and the transport (REST, GraphQL, App auth) can change freely."""
 
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Protocol
+from urllib.parse import quote
 
 import httpx
 
@@ -40,6 +41,59 @@ class IssueSnapshot:
     comments: list[IssueComment] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class RepoFile:
+    """A regular file found in a repository (agent-readiness gate, ADR-0015).
+
+    ``path`` is the path as stored in the repository (its real case); ``configured`` is the
+    configured agent-doc path it matched."""
+
+    path: str
+    configured: str
+    size: int
+
+
+def split_doc_path(path: str) -> tuple[str, str]:
+    """``"a/b/C.md"`` -> ``("a/b", "C.md")``; a root file has the directory ``""``."""
+    directory, _, name = path.rpartition("/")
+    return directory, name
+
+
+def match_doc_entries(directory: str, configured: Iterable[str], entries: Any) -> list[RepoFile]:
+    """The regular files in one contents-API directory listing that match ``configured`` paths
+    (all in ``directory``). File names match case-insensitively; only ``type == "file"`` counts.
+
+    ``entries`` is GitHub's JSON for ``GET /repos/{o}/{r}/contents/{directory}``. When the path
+    is not a directory GitHub returns an object instead of a list: then nothing matches. Pure, so
+    the test fake shares it with ``GitHubClient``.
+    """
+    wanted: dict[str, str] = {}
+    for path in configured:
+        wanted.setdefault(split_doc_path(path)[1].casefold(), path)
+    if not isinstance(entries, list):
+        return []
+    found: list[RepoFile] = []
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("type") != "file":
+            continue  # dir, symlink, submodule
+        name, size = entry.get("name"), entry.get("size")
+        if not isinstance(name, str) or not isinstance(size, int) or isinstance(size, bool):
+            continue
+        if name.casefold() in wanted:
+            found.append(RepoFile(f"{directory}/{name}" if directory else name, wanted[name.casefold()], size))
+    return sorted(found, key=lambda f: f.path)
+
+
+def group_doc_paths(paths: Sequence[str]) -> dict[str, list[str]]:
+    """Configured paths grouped by directory: one listing per directory. The root (``""``) is
+    always first, even with no root path configured: its listing doubles as the repository-level
+    access check, so a missing or inaccessible repository is an error, never "no agent docs"."""
+    groups: dict[str, list[str]] = {"": []}
+    for path in paths:
+        groups.setdefault(split_doc_path(path)[0], []).append(path)
+    return groups
+
+
 def _app_id(obj: dict[str, Any]) -> int | None:
     app_id = (obj.get("performed_via_github_app") or {}).get("id")
     return app_id if isinstance(app_id, int) and not isinstance(app_id, bool) else None
@@ -54,6 +108,14 @@ class GitHubGateway(Protocol):
 
     async def create_issue_comment(self, repo_full_name: str, number: int, body: str) -> int:
         """Post a comment and return its id."""
+        ...
+
+    async def find_agent_docs(self, repo_full_name: str, paths: Sequence[str], *, min_bytes: int = 1) -> list[RepoFile]:
+        """The regular files on the default branch matching ``paths`` (ADR-0015), with sizes.
+        Stops after the root once a root file of at least ``min_bytes`` was found (no further calls).
+
+        Directories match exactly, file names case-insensitively. A missing subdirectory means
+        its paths are absent; any other error (including on the root) is raised."""
         ...
 
 
@@ -192,3 +254,25 @@ class GitHubClient:
     async def create_issue_comment(self, repo_full_name: str, number: int, body: str) -> int:
         resp = await self._request("POST", f"/repos/{repo_full_name}/issues/{number}/comments", json={"body": body})
         return int(resp.json()["id"])
+
+    async def find_agent_docs(self, repo_full_name: str, paths: Sequence[str], *, min_bytes: int = 1) -> list[RepoFile]:
+        """One contents-API listing per directory holding a configured path (the root always first),
+        on the default branch (no ``ref``). Directory listings are not paginated by GitHub (up to
+        1,000 entries; beyond that the listing is truncated, ADR-0015). A 404 on a subdirectory
+        means it does not exist; a 404 on the root (repo missing, not accessible, or empty) and every
+        other error is raised as ``httpx.HTTPStatusError`` for ``classify_response`` (ADR-0011)."""
+        found: list[RepoFile] = []
+        for directory, configured in group_doc_paths(paths).items():
+            if directory and any(f.size >= min_bytes for f in found):
+                # The root already has a guide that counts: a subdirectory listing can only add
+                # detail, and its error (403/5xx) must not fail a ready repo (QA-R2).
+                break
+            suffix = "/" + "/".join(quote(seg, safe="") for seg in directory.split("/")) if directory else ""
+            try:
+                resp = await self._request("GET", f"/repos/{repo_full_name}/contents{suffix}")
+            except httpx.HTTPStatusError as exc:
+                if directory and exc.response.status_code == 404:
+                    continue
+                raise
+            found.extend(match_doc_entries(directory, configured, resp.json()))
+        return found
