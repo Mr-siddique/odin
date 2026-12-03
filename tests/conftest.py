@@ -1,7 +1,10 @@
 import hashlib
 import hmac
 import json
-from collections.abc import AsyncIterator
+import os
+import shutil
+import subprocess
+from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime
 from typing import Any
 
@@ -15,6 +18,43 @@ from odin.config import Settings
 from odin.db.models import Base, Repository
 from odin.github.client import IssueComment, IssueSnapshot
 from odin.main import create_app
+
+# Hermetic: odin-worker's startup sandbox sweep would call the real docker CLI (ADR-0014).
+# Tests that exercise the sweep pass sandbox_sweep_on_start=True and a fake runner explicitly.
+os.environ["ODIN_SANDBOX_SWEEP_ON_START"] = "false"
+
+# Docker integration tests (test_sandbox_docker.py, test_qa_4.py; marker ``docker``) use this label
+# prefix, so they never touch the installation's real proxies, egress network or sandboxes
+# ("odin"). The session removes the test proxies, networks and helper containers at the end (the
+# test sandboxes remove themselves). The proxy image (odin-sandbox-proxy:trixie) is kept.
+DOCKER_TEST_PREFIX = "odintest"
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _remove_docker_test_objects() -> Iterator[None]:
+    yield
+    if shutil.which("docker") is None:
+        return
+
+    def docker(*args: str) -> str:
+        try:
+            res = subprocess.run(["docker", *args], capture_output=True, text=True, timeout=60)  # noqa: S603, S607
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+        return res.stdout
+
+    p = DOCKER_TEST_PREFIX
+    if f"{p}-" not in docker("ps", "-a", "--format", "{{.Names}}") + docker("network", "ls", "--format", "{{.Name}}"):
+        return
+    for label in (f"{p}.proxy=true", f"{p}.test=true"):
+        ids = docker("ps", "-aq", "--filter", f"label={label}").split()
+        if ids:
+            docker("rm", "--force", "--volumes", *ids)
+    for label in (f"{p}.managed=true", f"{p}.test=true"):
+        for net in docker("network", "ls", "--filter", f"label={label}", "--format", "{{.Name}}").split():
+            docker("network", "rm", net)
+    docker("network", "rm", f"{p}-sandbox-egress")
+
 
 WEBHOOK_SECRET = "test-secret"
 API_TOKEN = "test-token"

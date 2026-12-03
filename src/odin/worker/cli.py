@@ -31,6 +31,9 @@ from odin.db.session import make_engine, make_sessionmaker
 from odin.domain.states import TaskState
 from odin.github.app_auth import GitHubAppAuth, GitHubAppAuthError
 from odin.logging import configure_logging
+from odin.sandbox.clone import MIN_HOST_GIT
+from odin.sandbox.docker import DockerSandbox, SandboxConfig
+from odin.sandbox.errors import SandboxError
 from odin.worker.loop import Worker
 from odin.worker.steps import Step, WorkerDeps, app_github_resolver, default_steps
 
@@ -99,6 +102,35 @@ async def check_clock(engine: AsyncEngine, settings: Settings, now: datetime | N
     return True
 
 
+async def warn_if_host_git_outdated(sandbox: DockerSandbox) -> tuple[int, int, int] | None:
+    """Log a warning when the host git (which clones untrusted repositories) is older than
+    ``MIN_HOST_GIT`` (ADR-0014). Returns the version found."""
+    version = await sandbox.git.version()
+    if version is None or version < MIN_HOST_GIT:
+        log.warning(
+            "worker.host_git_outdated",
+            found=".".join(map(str, version)) if version else None,
+            required=".".join(map(str, MIN_HOST_GIT)),
+        )
+    return version
+
+
+async def sweep_sandboxes(settings: Settings, worker_id: str, sandbox: DockerSandbox | None = None) -> int | None:
+    """Remove leftover Odin sandbox containers older than ``sandbox_max_age_seconds`` (ADR-0014).
+
+    Never stops the worker from starting: without Docker, reminders and context validation must
+    still run. Returns the number removed, or None if the sweep could not run."""
+    if not settings.sandbox_sweep_on_start:
+        return None
+    sandbox = sandbox or DockerSandbox(SandboxConfig.from_settings(settings), worker_id=worker_id)
+    await warn_if_host_git_outdated(sandbox)
+    try:
+        return await sandbox.sweep()
+    except SandboxError as exc:
+        log.info("worker.sandbox_sweep_skipped", error=str(exc))
+        return None
+
+
 async def serve(
     settings: Settings,
     *,
@@ -153,6 +185,7 @@ async def _serve(
                 settings=settings, github=app_github_resolver(auth, http), context_validator=context_validator
             )
             worker = Worker(make_sessionmaker(engine), deps, worker_steps(deps))
+            await sweep_sandboxes(settings, worker.worker_id)
             if install_signal_handlers:
                 _install_signal_handlers(worker)
             if on_worker is not None:

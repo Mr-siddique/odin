@@ -1,14 +1,16 @@
 """Read API backing the dashboard (spec §14) plus repository configuration."""
 
+import re
 from datetime import datetime
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from odin.api.deps import require_api_token
+from odin.config import IMAGE_PATTERN
 from odin.db.models import Approval, Clarification, Finding, Repository, Task, TaskEvent
 from odin.db.session import get_session
 from odin.domain.states import ACTIVE_STATES, TaskState
@@ -23,6 +25,28 @@ class RepositoryIn(BaseModel):
     default_branch: str = "main"
     max_fix_iterations: int = 3
     checks: dict[str, Any] = {}
+    # Sandbox overrides (ADR-0014); None = auto-detect. Commands run with ``sh -c`` inside the
+    # repository's container only, never on the host.
+    sandbox_image: str | None = Field(default=None, max_length=255)
+    install_command: str | None = Field(default=None, max_length=4000)
+    test_command: str | None = Field(default=None, max_length=4000)
+
+    @field_validator("sandbox_image")
+    @classmethod
+    def _image_ref(cls, v: str | None) -> str | None:
+        if v is not None and not re.fullmatch(IMAGE_PATTERN, v):
+            raise ValueError("not a valid image reference (e.g. python:3.12-trixie or name@sha256:...)")
+        return v
+
+    @field_validator("install_command", "test_command")
+    @classmethod
+    def _command(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        v = v.strip()
+        if "\0" in v:
+            raise ValueError("command must not contain NUL")
+        return v or None
 
 
 class RepositoryOut(RepositoryIn):

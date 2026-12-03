@@ -49,6 +49,10 @@ class Repository(Base):
     checks: Mapped[dict[str, Any]] = mapped_column(default=dict)
     # GitHub App installation covering this repo, learned from webhook payloads (ADR-0010).
     installation_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    # Sandbox overrides (ADR-0014). None = auto-detect from the repository's marker files.
+    sandbox_image: Mapped[str | None] = mapped_column(String(255), nullable=True, default=None)
+    install_command: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
+    test_command: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 

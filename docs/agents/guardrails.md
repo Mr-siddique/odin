@@ -36,7 +36,7 @@ Invariants that must hold in every change. Each one says **why** it exists, **wh
 
 ## G6. Secrets and isolation
 
-- **Rule:** Secrets come only from `ODIN_*` environment variables via `Settings` (`SecretStr`). Never log them or pass them into agent workspaces. Target-repo code runs only in isolated workspaces (not built yet; see memory.md). Use least-privilege GitHub tokens. Never commit `.env`.
+- **Rule:** Secrets come only from `ODIN_*` environment variables via `Settings` (`SecretStr`). Never log them or pass them into agent workspaces. Target-repo code runs only in isolated workspaces (`odin/sandbox`, ADR-0014): no token, env, host file or Docker socket inside the container, no direct network (an internal run network with no gateway into the host, and only the egress proxy, which refuses the Docker host and private addresses; never default to `ODIN_SANDBOX_NETWORK_MODE=open`), and the host never runs git on a tree a container has touched. Use least-privilege GitHub tokens. Never commit `.env`.
 - **Why:** Spec §13 security requirements.
 
 ## G7. Fail safe, fail loud

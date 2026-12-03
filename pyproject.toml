@@ -38,6 +38,14 @@ dev = [
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+# Docker integration tests and tests that reach the public internet are opt-in:
+#   uv run pytest -q -m "docker or online"
+# (a later -m replaces this one; with -m "docker or online" they are skipped when Docker is absent).
+addopts = ["-m", "not docker and not online"]
+markers = [
+    "docker: needs a local Docker daemon (sandbox integration tests, ADR-0014)",
+    "online: reaches the public internet",
+]
 
 [tool.ruff]
 line-length = 120
@@ -50,6 +58,8 @@ ignore = ["S101", "S104"]
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["S105", "S106"]
 "src/odin/db/models.py" = ["RUF012"]  # SQLAlchemy declarative class attrs
+# A sandbox ``timeout`` must kill the process (in the container too), not just cancel the await.
+"src/odin/sandbox/**" = ["ASYNC109"]
 
 [tool.mypy]
 python_version = "3.12"

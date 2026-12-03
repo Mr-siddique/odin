@@ -23,6 +23,7 @@ The product spec is [project.md](project.md). This file is the router; read only
 | Agent roles (dev / QA / reviewer) | [ADR-0004](docs/agents/decisions/0004-agent-protocols.md) | `src/odin/agents/protocols.py` | — |
 | Claude context validator, agent usage, Anthropic errors | [ADR-0013](docs/agents/decisions/0013-claude-context-validator.md) | `src/odin/agents/claude_context.py`, `src/odin/agents/usage.py` | `tests/test_claude_context.py`, `tests/test_qa_5.py` |
 | Worker process, leases, reminders job | [ADR-0012](docs/agents/decisions/0012-worker-leases.md), [ADR-0008](docs/agents/decisions/0008-clarification-reminders.md) | `src/odin/worker/` | `tests/test_worker_*.py`, `tests/test_qa_3c.py` |
+| Sandbox (isolated workspace, stack detection, clone) | guardrails G5/G6, [ADR-0014](docs/agents/decisions/0014-docker-sandbox.md) | `src/odin/sandbox/` | `tests/test_sandbox.py`, `tests/test_sandbox_docker.py`, `tests/test_qa_4.py` (Docker tests: `-m "docker or online"`) |
 | GitHub API calls | guardrails G4 | `src/odin/github/` | fakes in `tests/conftest.py` |
 | DB schema | "Schema changes" below | `src/odin/db/models.py`, `migrations/` | — |
 | Dashboard API (UI deferred, see memory.md) | spec §14 | `src/odin/api/tasks.py` | `tests/test_intake_and_context.py` |
@@ -33,6 +34,7 @@ The product spec is [project.md](project.md). This file is the router; read only
 ```bash
 uv sync                                    # install
 uv run pytest -q                           # tests (SQLite in-memory, no services needed)
+uv run pytest -q -m "docker or online"     # sandbox integration tests (Docker; some need internet)
 uv run ruff check . && uv run ruff format . && uv run mypy src   # lint, format, types (strict)
 docker compose up -d postgres              # local Postgres
 uv run alembic upgrade head                # apply migrations
@@ -54,6 +56,7 @@ uv run odin                                # API on :8000 (docs at /docs)
 - Services and orchestrator steps take an `AsyncSession` and **do not commit**; the caller (route handler or worker) owns the transaction.
 - External systems sit behind a `Protocol` (`GitHubGateway`, agent roles). Tests use fakes, never the network.
 - Every task state change goes through `services.tasks.transition`. Every agent action leaves a `TaskEvent`.
+- Odin will be open-sourced: no operational value is hardcoded in logic. Defaults live in `Settings` (`ODIN_*` env vars, documented in `.env.example`), with per-repo overrides where sensible; pure functions take config as input.
 
 ## Schema changes
 

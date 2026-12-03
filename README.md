@@ -15,7 +15,7 @@ uv sync
 cp .env.example .env            # fill in tokens and secrets
 docker compose up -d postgres
 uv run alembic upgrade head
-uv run odin                     # http://localhost:8000/docs
+uv run odin                     # http://127.0.0.1:8000/docs (ODIN_API_HOST / ODIN_API_PORT)
 ```
 
 Register a repository:
@@ -32,6 +32,7 @@ Then point a GitHub webhook at `POST /webhooks/github`. Use content type `applic
 
 ```bash
 uv run pytest -q
+uv run pytest -q -m "docker or online"   # sandbox integration tests: need Docker (and internet)
 uv run ruff check . && uv run ruff format . && uv run mypy src
 ```
 
