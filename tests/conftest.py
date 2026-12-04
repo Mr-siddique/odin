@@ -191,6 +191,9 @@ class FakeGitHub:
             found.extend(match_doc_entries(directory, configured, self.tree[directory]))
         return found
 
+    async def git_token(self) -> SecretStr:
+        return SecretStr("ghs_fake-installation-token")
+
     async def get_issue_snapshot(self, repo_full_name: str, number: int) -> IssueSnapshot:
         return IssueSnapshot(
             repo_full_name=repo_full_name,

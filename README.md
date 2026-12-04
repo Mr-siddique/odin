@@ -28,6 +28,15 @@ curl -X POST localhost:8000/api/repositories \
 
 Then point a GitHub webhook at `POST /webhooks/github`. Use content type `application/json`, the same secret as `ODIN_GITHUB_WEBHOOK_SECRET`, and subscribe to the **Issues** and **Issue comments** events.
 
+### Before you enable Odin on a repository: keep CI secrets away from `odin/**`
+
+Odin's developer agent pushes its work to the branch `odin/issue-<n>` **in the same repository** (decision 21). The agent writes code that your CI may run (test scripts, build files, package manifests), and an issue could be written to steer it (prompt injection). Odin limits this: only repository insiders can trigger it, hidden HTML comments in issues are never shown to the agent, and pushes that change `.github/workflows/` are refused and stop the task. The remaining risk is yours to manage:
+
+- **Do not expose secrets to workflows running on `odin/**` branches.** Put secrets behind [environment protection rules](https://docs.github.com/actions/deployment/targeting-different-environments/using-environments-for-deployment) that exclude `odin/**`, or add `branches-ignore: ['odin/**']` to the `push` trigger of every workflow that uses secrets.
+- Do not grant Odin's GitHub App the **Workflows** permission unless you want it to be able to change workflow files.
+
+Pushing to a fork instead is future scope (ADR-0017).
+
 ## Development
 
 ```bash

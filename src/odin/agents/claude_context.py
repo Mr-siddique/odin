@@ -23,6 +23,7 @@ from odin.agents.errors import AgentError, AgentOutputError
 from odin.agents.protocols import ContextVerdict
 from odin.agents.usage import AgentUsage, report_usage
 from odin.config import Settings
+from odin.domain.trust import strip_html_comments
 from odin.github.client import IssueSnapshot
 from odin.orchestrator.comments import is_odin_identity
 from odin.redaction import redact_secrets
@@ -120,14 +121,16 @@ Write every string in plain English, concisely.
 
 def render_issue(issue: IssueSnapshot, settings: Settings) -> str:
     """The issue as JSON, with every ``<``, ``>`` and ``&`` escaped so nothing inside can close
-    (or fake) the delimiting tag. Comment order is preserved."""
+    (or fake) the delimiting tag. Comment order is preserved. HTML comments are removed from the
+    body and the comments first: the agent gets what a triager sees on GitHub (hidden text never
+    reaches the context validator or the developer, which share this function)."""
     data: dict[str, Any] = {
         "repository": issue.repo_full_name,
         "number": issue.number,
         "title": issue.title,
         "author": issue.author,
         "labels": list(issue.labels),
-        "description": issue.body,
+        "description": strip_html_comments(issue.body),
         "comments": [
             {
                 "author": c.author,
@@ -135,7 +138,7 @@ def render_issue(issue: IssueSnapshot, settings: Settings) -> str:
                 "is_issue_author": c.author == issue.author,
                 "odin_authored": is_odin_identity(settings, login=c.author, via_app_id=c.via_app_id),
                 "created_at": c.created_at.isoformat(),
-                "body": c.body,
+                "body": strip_html_comments(c.body),
             }
             for c in issue.comments
         ],

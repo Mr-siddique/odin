@@ -83,14 +83,14 @@ async def fresh(sessionmaker: async_sessionmaker[AsyncSession], task_id: int) ->
 async def test_only_states_with_registered_step_are_claimed(
     session: AsyncSession, sessionmaker: async_sessionmaker[AsyncSession], repo: Repository
 ) -> None:
-    await add_task(session, repo, 1, TaskState.READY_TO_START)
+    await add_task(session, repo, 1, TaskState.QA_IN_PROGRESS)
     await add_task(session, repo, 2, TaskState.WAITING_FOR_CONTEXT)
     await add_task(session, repo, 3, TaskState.BLOCKED)
     target = await add_task(session, repo, 4, TaskState.VALIDATING_CONTEXT)
 
-    # Chunk 3b registers exactly VALIDATING_CONTEXT.
+    # Context validation (chunk 5) and the developer (chunk 6b: READY_TO_START, IMPLEMENTING).
     states = registered_states()
-    assert states == VALIDATING
+    assert states == VALIDATING | {TaskState.READY_TO_START, TaskState.IMPLEMENTING}
 
     async with sessionmaker() as s:
         claim = await claim_next(s, worker_id="w1", states=states, now=T0, lease_seconds=LEASE)

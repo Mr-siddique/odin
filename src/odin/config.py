@@ -16,6 +16,15 @@ from odin.domain.agent_docs import (
     worst_case_comment_length,
 )
 from odin.domain.budget import DEFAULT_BUDGET_COMMENT, check_budget_comment_template
+from odin.domain.developer import (
+    DEFAULT_NO_CHANGES_COMMENT,
+    DEFAULT_PUSH_REJECTED_COMMENT,
+    DEFAULT_STOPPED_COMMENT,
+    NO_CHANGES_PLACEHOLDERS,
+    PUSH_REJECTED_PLACEHOLDERS,
+    STOPPED_PLACEHOLDERS,
+    check_template,
+)
 from odin.domain.pricing import ModelPrice, UnknownModelPrice, price_for
 
 # A docker image reference: no whitespace, never starting with '-' (so it is never read as a flag).
@@ -218,6 +227,43 @@ class Settings(BaseSettings):
     developer_model: str = "claude-sonnet-5-5"
     # Models the gateway lets the sandbox use (JSON list). Empty = only ``developer_model``.
     developer_allowed_models: tuple[str, ...] = ()
+    # Wall-clock limit of one Claude Code run in the sandbox. Reaching it stops the run like an
+    # exhausted budget: the work so far is pushed, a comment explains, the task is BLOCKED.
+    developer_timeout_seconds: float = Field(default=3600, gt=0, le=6 * 3600)
+    # ``claude --max-turns``: agentic turns per run (same outcome as the time limit when reached).
+    developer_max_turns: int = Field(default=200, ge=1, le=10_000)
+    # Author and committer of the commits made in the sandbox (Claude Code's and Odin's own
+    # "work in progress" commit). Set them to the GitHub App's bot identity
+    # (``<app-user-id>+<app-slug>[bot]@users.noreply.github.com``) to have commits attributed to it.
+    developer_git_name: str = Field(default="Odin", min_length=1, max_length=100, pattern=r"^[^\x00-\x1f<>\n]+$")
+    developer_git_email: str = Field(
+        default="odin@users.noreply.github.com", min_length=3, max_length=200, pattern=r"^[^\s<>@]+@[^\s<>@]+$"
+    )
+    # Comment when a developer run stops before finishing (budget, time or turn limit; decision 20).
+    # Empty = built-in text. Placeholders: {reason}, {spent}, {budget}, {progress}, {label}.
+    developer_stopped_comment: str = ""
+    # Comment when a run finished without a new commit (earlier runs' commits on a resumed branch do
+    # not count). Empty = built-in text.
+    # Placeholder: {label}.
+    developer_no_changes_comment: str = ""
+    # Comment when GitHub rejected the push by policy (workflow files without the Workflows
+    # permission, push protection, file size, a ruleset, a pre-receive hook; the task is BLOCKED, no
+    # retry). Empty = built-in text. Placeholders: {reason} (Odin's fixed phrase for the kind of
+    # rejection, never GitHub's message), {label}.
+    developer_push_rejected_comment: str = ""
+
+    # Claude Code, the developer agent's CLI (ADR-0017). The worker downloads this pinned version's
+    # standalone Linux binary once (verified against the release manifest's SHA-256) into the cache
+    # and copies it into each sandbox; the sandbox itself never downloads it.
+    claude_code_version: str = Field(default="2.1.332", pattern=r"^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,6}$")
+    # Release bucket: ``<url>/<version>/manifest.json`` and ``<url>/<version>/<platform>/claude``.
+    claude_code_dist_url: str = Field(
+        default="https://downloads.claude.ai/claude-code-releases", pattern=r"^https://[^\s@]+[^/\s@]$"
+    )
+    # Host directory for the downloaded binaries. Empty = ``$XDG_CACHE_HOME/odin/claude-code``
+    # (``~/.cache/odin/claude-code``). About 400 MB per version and platform.
+    claude_code_cache_dir: str = ""
+    claude_code_download_timeout_seconds: float = Field(default=900, gt=0, le=3600)
 
     # Per-run LLM gateway (ADR-0016). ``ODIN_GATEWAY_*``. One container per task run on the run's
     # internal network; it holds the Anthropic key, forwards to ODIN_ANTHROPIC_BASE_URL (https)
@@ -449,6 +495,32 @@ class Settings(BaseSettings):
     def _budget_comment(cls, value: str) -> str:
         return check_budget_comment_template(value)
 
+    @field_validator("developer_stopped_comment")
+    @classmethod
+    def _stopped_comment(cls, value: str) -> str:
+        return check_template(value, STOPPED_PLACEHOLDERS, "ODIN_DEVELOPER_STOPPED_COMMENT")
+
+    @field_validator("developer_no_changes_comment")
+    @classmethod
+    def _no_changes_comment(cls, value: str) -> str:
+        return check_template(value, NO_CHANGES_PLACEHOLDERS, "ODIN_DEVELOPER_NO_CHANGES_COMMENT")
+
+    @field_validator("developer_push_rejected_comment")
+    @classmethod
+    def _push_rejected_comment(cls, value: str) -> str:
+        return check_template(value, PUSH_REJECTED_PLACEHOLDERS, "ODIN_DEVELOPER_PUSH_REJECTED_COMMENT")
+
+    def push_rejected_comment_template(self) -> str:
+        text = self.developer_push_rejected_comment
+        return text if text.strip() else DEFAULT_PUSH_REJECTED_COMMENT
+
+    def stopped_comment_template(self) -> str:
+        return self.developer_stopped_comment if self.developer_stopped_comment.strip() else DEFAULT_STOPPED_COMMENT
+
+    def no_changes_comment_template(self) -> str:
+        text = self.developer_no_changes_comment
+        return text if text.strip() else DEFAULT_NO_CHANGES_COMMENT
+
     @model_validator(mode="after")
     def _models_priced(self) -> "Settings":
         if self.developer_allowed_models and self.developer_model not in self.developer_allowed_models:
@@ -459,6 +531,27 @@ class Settings(BaseSettings):
                 price_for(model, prices)
             except UnknownModelPrice:
                 raise ValueError(f"ODIN_MODEL_PRICES has no price for {model}") from None
+        return self
+
+    @model_validator(mode="after")
+    def _sandbox_outlives_a_run(self) -> "Settings":
+        """A worker's startup sweep removes this prefix's sandboxes older than
+        ``sandbox_max_age_seconds``, whoever runs them (QA-6b F6). It must never catch a live
+        developer run: its age bound is the longest a run may take (clone, create, Claude Code
+        download, the run itself, and a margin of ten docker calls for the rest)."""
+        longest = (
+            self.sandbox_clone_timeout_seconds
+            + self.sandbox_create_timeout_seconds
+            + self.claude_code_download_timeout_seconds
+            + self.developer_timeout_seconds
+            + 10 * self.sandbox_docker_timeout_seconds
+        )
+        if self.sandbox_max_age_seconds <= longest:
+            raise ValueError(
+                f"ODIN_SANDBOX_MAX_AGE_SECONDS must exceed the longest developer run ({longest:.0f} s: "
+                "ODIN_DEVELOPER_TIMEOUT_SECONDS plus the clone, create, download and docker timeouts), "
+                "or the startup sweep could remove a running sandbox"
+            )
         return self
 
     @model_validator(mode="after")

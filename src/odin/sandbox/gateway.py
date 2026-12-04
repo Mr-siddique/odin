@@ -43,6 +43,7 @@ from pydantic import SecretStr
 from odin.agents.usage import AgentUsage
 from odin.config import Settings
 from odin.domain.pricing import ModelPrice, price_for
+from odin.redaction import printable
 from odin.sandbox.archive import single_regular_file
 from odin.sandbox.errors import SandboxError, SandboxInfraError
 from odin.sandbox.network import ensure_image, log_opts
@@ -58,6 +59,13 @@ USAGE_PATH = f"{RUN_DIR}/usage.jsonl"
 SCRIPT_PATH = f"{APP_DIR}/odin_gateway.py"
 # Sent by the sandbox; the gateway drops it and uses the real key. Not a secret.
 DUMMY_API_KEY = "odin-llm-gateway-dummy-key"
+# ``log_events``: the gateway's own log (``server.LOG_KEY``); accounting kinds are read from the
+# usage file instead (``read_usage``).
+LOG_KIND_KEY = "odin_gateway"
+ACCOUNTING_LOG_KINDS = frozenset({"started", "usage", "unbilled", "budget_stop"})
+BUDGET_STOP_KIND = "budget_stop"
+LOG_EVENTS_TAIL = 2000
+LOG_EVENTS_BYTES = 4 * 1024 * 1024
 # ~200k records. The gateway stops admitting before its file reaches it (``usage_file_limit``).
 MAX_USAGE_BYTES = 64 * 1024 * 1024
 
@@ -306,6 +314,34 @@ def parse_usage_lines(data: bytes, run_id: str = "") -> list[GatewayUsage]:
     return [out[k] for k in sorted(out)]
 
 
+@dataclass(frozen=True)
+class GatewayLedger:
+    """What the gateway's usage file says (``LlmGateways.read_ledger``)."""
+
+    usage: list[GatewayUsage]
+    # ``parse_budget_stop``: the gateway's first budget refusal, None if it never refused for budget.
+    budget_stop: dict[str, object] | None = None
+
+
+def parse_budget_stop(data: bytes) -> dict[str, object] | None:
+    """The gateway's durable record of its first budget refusal (``budget_stop``, QA-6b F3) as a
+    log-style event ``{"event": "budget_stop", "status": 402, "reason": ...}``; None if there is
+    none. Type-checked like every other gateway field."""
+    for line in data.decode("utf-8", "replace").splitlines():
+        if BUDGET_STOP_KIND not in line:
+            continue
+        try:
+            rec = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(rec, dict) or rec.get(LOG_KIND_KEY) != BUDGET_STOP_KIND:
+            continue
+        status, reason = rec.get("status"), rec.get("reason")
+        if isinstance(status, int) and not isinstance(status, bool) and isinstance(reason, str):
+            return {"event": BUDGET_STOP_KIND, "status": status, "reason": printable(reason)[:40]}
+    return None
+
+
 def _gateway_tar(cfg: GatewayConfig, *, runtime: Mapping[str, Any], api_key: str) -> bytes:
     """Scripts (root-owned, read-only), the config and the key (gateway uid, 0400, in a 0700 dir)."""
     buf = io.BytesIO()
@@ -472,7 +508,9 @@ class LlmGateways:
         try:
             await self.cli.check(
                 "docker cp (gateway files)",
-                ["cp", "--archive", "-", f"{name}:/"],
+                # Plain ``docker cp`` keeps the tar's owners (root scripts, gateway-owned key and
+                # config); ``--archive`` would chown everything to the gateway user (QA-6b F2).
+                ["cp", "-", f"{name}:/"],
                 stdin=_gateway_tar(self.cfg, runtime=runtime, api_key=key),
             )
             await self.cli.check("docker start (gateway)", ["start", name])
@@ -513,17 +551,58 @@ class LlmGateways:
             raise SandboxError(f"gateway file {path} too large", transient=False)
         return single_regular_file(res.stdout, limit)
 
-    async def read_usage(self, name: str, run_id: str = "") -> list[GatewayUsage]:
-        """The gateway's usage records so far ([] if it made no metered request yet), attributed
-        to ``run_id``. Raises ``SandboxError`` if the file can't be read (docker failure, missing
-        container, too large): the caller charges the run's whole budget (``spend_unknown``),
-        never zero."""
+    async def read_ledger(self, name: str, run_id: str = "") -> GatewayLedger:
+        """The gateway's usage file in **one** read (review 6b L5): its usage records so far ([] if
+        it made no metered request yet), attributed to ``run_id``, and its ``budget_stop`` record
+        (None if it never refused for budget reasons). Raises ``SandboxError`` if the file can't be
+        read (docker failure, missing container, too large): the caller charges the run's whole
+        budget (``spend_unknown``), never zero."""
         try:
             data = await self._copy_out(name, USAGE_PATH, MAX_USAGE_BYTES)
         except SandboxError as exc:
             log.error("sandbox.gateway_usage_unreadable", container=name, error=str(exc))
             raise
-        return [] if data is None else parse_usage_lines(data, run_id)
+        if data is None:
+            return GatewayLedger(usage=[])
+        return GatewayLedger(usage=parse_usage_lines(data, run_id), budget_stop=parse_budget_stop(data))
+
+    async def read_usage(self, name: str, run_id: str = "") -> list[GatewayUsage]:
+        """``read_ledger``'s usage records."""
+        return (await self.read_ledger(name, run_id)).usage
+
+    async def log_events(self, name: str, *, tail: int = LOG_EVENTS_TAIL) -> list[dict[str, object]]:
+        """The gateway's non-accounting log events (``refused``, ``betas_stripped``,
+        ``max_tokens_lowered``, ``internal_error``, ...) among its last ``tail`` log lines, oldest
+        first. Read from ``docker logs`` (the gateway's stdout, which the sandbox cannot write).
+        Every field is type-checked: only ints and short strings (lists of them) are kept."""
+        res = await self.cli.run(["logs", "--tail", str(tail), name], output_limit=LOG_EVENTS_BYTES)
+        if res.returncode != 0:
+            raise SandboxInfraError(f"docker logs (gateway) failed (exit {res.returncode}): {_err(res)}")
+        events: list[dict[str, object]] = []
+        for line in res.stdout.decode("utf-8", "replace").splitlines():
+            if not line.startswith("{"):
+                continue
+            try:
+                raw = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(raw, dict):
+                continue
+            kind = raw.get(LOG_KIND_KEY)
+            if not isinstance(kind, str) or kind in ACCOUNTING_LOG_KINDS or len(kind) > 40:
+                continue
+            event: dict[str, object] = {"event": kind}
+            for key, value in raw.items():
+                if key == LOG_KIND_KEY or not isinstance(key, str) or len(key) > 40:
+                    continue
+                if isinstance(value, int) and not isinstance(value, bool):
+                    event[key] = value
+                elif isinstance(value, str):
+                    event[key] = printable(value)[:200]
+                elif isinstance(value, list):
+                    event[key] = [printable(v)[:100] for v in value if isinstance(v, str)][:20]
+            events.append(event)
+        return events
 
     def spend_unknown(self, run_id: str, budget_usd: float) -> GatewayUsage:
         """The stand-in for unreadable records: the run's whole LLM budget (QA-6a F3)."""

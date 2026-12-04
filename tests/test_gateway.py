@@ -29,6 +29,7 @@ from odin.sandbox.gateway import (
     GatewayConfig,
     _gateway_tar,
     gateway_sources,
+    parse_budget_stop,
     parse_usage_lines,
 )
 from tests.test_sandbox import (
@@ -515,6 +516,46 @@ async def test_budget_exhausted_refuses_with_402_and_no_retry(rig: Rig, capsys: 
 
 
 @pytest.mark.parametrize("rig", [{"budget": 0.0}], indirect=True)
+async def test_the_first_budget_refusal_is_recorded_durably_once(
+    rig: Rig, capsys: Capture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """QA-6b F3: the budget stop goes to the usage file (which the sandbox can't flood), once; the
+    log keeps at most MAX_LOGGED_REFUSALS refusal lines."""
+    monkeypatch.setattr(gw, "MAX_LOGGED_REFUSALS", 3)
+    async with _client(rig) as c:
+        statuses = [(await c.post("/v1/messages", content=body())).status_code for _ in range(2)]
+        statuses += [(await c.post("/v1/messages", content=b"{")).status_code for _ in range(4)]
+    assert statuses == [402, 402, 400, 400, 400, 400]
+    stops = [json.loads(line) for line in rig.usage_file.read_text().splitlines()]
+    assert stops == [{"odin_gateway": "budget_stop", "run_id": rig.gateway.cfg.run_id, "status": 402,
+                      "reason": "budget_exhausted"}]  # fmt: skip
+    assert parse_budget_stop(rig.usage_file.read_bytes()) == {
+        "event": "budget_stop", "status": 402, "reason": "budget_exhausted"
+    }  # fmt: skip
+    assert parse_usage_lines(rig.usage_file.read_bytes()) == []  # not a usage record
+    logged = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    refused = [r for r in logged if r.get("odin_gateway") == "refused"]
+    assert len(refused) == 3 and refused[0]["reason"] == "budget_exhausted"
+    assert [r for r in logged if r.get("odin_gateway") == "refusals_not_logged"] == [
+        {"odin_gateway": "refusals_not_logged", "after": 3}
+    ]
+    assert rig.gateway.refusals == 6
+
+
+def test_parse_budget_stop_type_checks_every_field() -> None:
+    lines = [
+        b"not json budget_stop",
+        b'{"odin_gateway":"budget_stop","status":"402","reason":"budget_exhausted"}',
+        b'{"odin_gateway":"refused","status":402,"reason":"budget_stop"}',
+        b'{"odin_gateway":"budget_stop","status":402,"reason":"ledger\\u001b[2J_full\\n' + b"x" * 100 + b'"}',
+    ]
+    got = parse_budget_stop(b"\n".join(lines))
+    assert got is not None and got["status"] == 402
+    assert isinstance(got["reason"], str) and got["reason"].isprintable() and len(got["reason"]) == 40
+    assert parse_budget_stop(b"") is None
+
+
+@pytest.mark.parametrize("rig", [{"budget": 0.0}], indirect=True)
 async def test_zero_budget_refuses_everything_metered(rig: Rig) -> None:
     async with _client(rig) as c:
         r = await c.post("/v1/messages", content=body())
@@ -761,7 +802,7 @@ async def test_create_with_gateway_wires_sandbox_to_it_without_the_key(origin: P
     for call in runner.calls:
         assert KEY not in " ".join(call.argv) and KEY not in json.dumps(call.env)
     key_carriers = [c for c in runner.calls if isinstance(c.stdin, bytes) and KEY.encode() in c.stdin]
-    assert [c.argv[1:] for c in key_carriers] == [["cp", "--archive", "-", f"{GW_NAME}:/"]]
+    assert [c.argv[1:] for c in key_carriers] == [["cp", "-", f"{GW_NAME}:/"]]
     with tarfile.open(fileobj=io.BytesIO(key_carriers[0].stdin)) as tar:  # type: ignore[arg-type]
         runtime = json.loads(tar.extractfile("run/odin-gateway/config.json").read())  # type: ignore[union-attr]
     assert runtime["budget_usd"] == 0.75 and runtime["proxy"].startswith("odin-sandbox-proxy-")

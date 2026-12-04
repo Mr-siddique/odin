@@ -1226,12 +1226,13 @@ async def test_export_bundle(origin: Path, tmp_path: Path) -> None:
     assert dest.read_bytes() == bundle
     script_call, kill, cp = runner.calls
     assert kill.argv[-2] == "odin-kill"
-    assert script_call.argv[-5:] == [
+    assert script_call.argv[-6:] == [
         "odin-sh",
         "odin/issue-7",
         ws.base_sha,
         "/workspace",
         "/tmp/odin-export.bundle",
+        ws.head_sha,
     ]
     assert cp.argv[1:] == ["cp", "odin-task-42-v3:/tmp/odin-export.bundle", "-"]
 

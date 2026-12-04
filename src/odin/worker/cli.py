@@ -31,10 +31,13 @@ from odin.db.session import make_engine, make_sessionmaker
 from odin.domain.states import TaskState
 from odin.github.app_auth import GitHubAppAuth, GitHubAppAuthError
 from odin.logging import configure_logging
+from odin.orchestrator.develop import DeveloperDeps
+from odin.sandbox.claude_code import ClaudeCodeConfig, ClaudeCodeInstaller
 from odin.sandbox.clone import MIN_HOST_GIT
 from odin.sandbox.docker import DockerSandbox, SandboxConfig
 from odin.sandbox.errors import SandboxError
-from odin.worker.loop import Worker
+from odin.sandbox.push import HostBranchPublisher
+from odin.worker.loop import Worker, make_worker_id
 from odin.worker.runner import gateway_usage_recorder
 from odin.worker.steps import Step, WorkerDeps, app_github_resolver, default_steps
 
@@ -52,6 +55,12 @@ def worker_steps(deps: WorkerDeps) -> dict[TaskState, Step]:
     steps = default_steps()
     if deps.context_validator is None and steps.pop(TaskState.VALIDATING_CONTEXT, None) is not None:
         log.warning("worker.step_disabled", state=TaskState.VALIDATING_CONTEXT.value, reason="no ContextValidator")
+    if deps.developer is None:
+        for state in (TaskState.READY_TO_START, TaskState.IMPLEMENTING):
+            if steps.pop(state, None) is not None:
+                log.warning(
+                    "worker.step_disabled", state=state.value, reason="no developer (needs ODIN_ANTHROPIC_API_KEY)"
+                )
     if deps.github is None:
         for state in [s for s, step in steps.items() if step.needs_github]:
             del steps[state]
@@ -143,6 +152,33 @@ async def sweep_sandboxes(
         return None
 
 
+def developer_deps(
+    settings: Settings, worker_id: str, sessionmaker: async_sessionmaker[AsyncSession]
+) -> DeveloperDeps | None:
+    """The developer step's dependencies (ADR-0017), or None without an Anthropic key (the LLM
+    gateway needs it; the step is then not registered). Docker is not probed here: a missing
+    daemon fails the step as a transient infrastructure error, like the sandbox sweep.
+
+    The Claude Code installer gets no shared HTTP client: it opens its own for a download, with
+    ``ODIN_CLAUDE_CODE_DOWNLOAD_TIMEOUT_SECONDS`` (the worker's GitHub client has a short timeout,
+    QA-6b F4)."""
+    if not settings.anthropic_api_key.get_secret_value():
+        return None
+    config = SandboxConfig.from_settings(settings)
+    sandbox = DockerSandbox(
+        config,
+        worker_id=worker_id,
+        anthropic_api_key=settings.anthropic_api_key,
+        gateway_usage_sink=gateway_usage_recorder(sessionmaker, settings.price_table(), worker_id),
+    )
+    return DeveloperDeps(
+        sandbox=sandbox,
+        installer=ClaudeCodeInstaller(ClaudeCodeConfig.from_settings(settings)),
+        publisher=HostBranchPublisher(sandbox.git, tmp_dir=config.tmp_dir),
+        tmp_dir=config.tmp_dir,
+    )
+
+
 async def serve(
     settings: Settings,
     *,
@@ -193,11 +229,15 @@ async def _serve(
         try:
             if not await check_clock(engine, settings):
                 return EXIT_CONFIG
-            deps = WorkerDeps(
-                settings=settings, github=app_github_resolver(auth, http), context_validator=context_validator
-            )
             sessionmaker = make_sessionmaker(engine)
-            worker = Worker(sessionmaker, deps, worker_steps(deps))
+            worker_id = make_worker_id()
+            deps = WorkerDeps(
+                settings=settings,
+                github=app_github_resolver(auth, http),
+                context_validator=context_validator,
+                developer=developer_deps(settings, worker_id, sessionmaker),
+            )
+            worker = Worker(sessionmaker, deps, worker_steps(deps), worker_id=worker_id)
             await sweep_sandboxes(settings, worker.worker_id, sessionmaker=sessionmaker)
             if install_signal_handlers:
                 _install_signal_handlers(worker)

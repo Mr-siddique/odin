@@ -27,6 +27,7 @@ import asyncio
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
+from typing import Any
 
 import structlog
 from sqlalchemy import inspect, select, text
@@ -41,6 +42,14 @@ from odin.domain.states import TaskState
 from odin.github.client import GitHubGateway
 from odin.sandbox.gateway import GatewayUsage, GatewayUsageSink
 from odin.services.budget import record_usage, task_spend
+from odin.services.checkpoints import (
+    CHECKPOINT_KIND,
+    CheckpointSink,
+    checkpoint_payload,
+    checkpoint_scope,
+    checkpoint_sink,
+    load_checkpoint,
+)
 from odin.services.tasks import TaskSuperseded, is_superseded, record_event, transition
 from odin.worker.leases import Claim, as_utc, release_lease, renew_lease
 from odin.worker.outcomes import Outcome, Phase, RunResult, classify_failure, describe_error
@@ -115,7 +124,12 @@ async def run_claimed(
         return await _record_failure(sessionmaker, claim, exc, "github", deps, clock)
 
     ctx = StepContext(
-        claim=claim, settings=deps.settings, clock=clock, github=github, context_validator=deps.context_validator
+        claim=claim,
+        settings=deps.settings,
+        clock=clock,
+        github=github,
+        context_validator=deps.context_validator,
+        developer=deps.developer,
     )
     return await _run_step(sessionmaker, claim, step, ctx, deps, clock, started)
 
@@ -151,13 +165,22 @@ async def _run_step(
             # The task's spend so far (ADR-0016), read here so the step needs no query before its
             # slow work. Usage recorded later in this step is not included: agents that make
             # several calls track their own spend on top (the LLM gateway does).
-            step_ctx = replace(ctx, task_spend_usd=await task_spend(session, task.id, prices))
+            # And what an earlier attempt of this step saved before failing (ADR-0017).
+            scope = await checkpoint_scope(session, task.id)
+            step_ctx = replace(
+                ctx,
+                task_spend_usd=await task_spend(session, task.id, prices),
+                checkpoint=await load_checkpoint(session, task.id, claim.state, scope),
+            )
             # End the read transaction before the step's slow work (LLM, GitHub): no connection
             # sits idle in a transaction for minutes. Correctness does not need it: the ORM flush
             # is version-checked and the release below is guarded by owner AND version. The
             # step's own statements autobegin a new transaction (READ COMMITTED on Postgres).
             await session.commit()
-            with usage_sink(_usage_recorder(sessionmaker, claim, prices)):
+            with (
+                usage_sink(_usage_recorder(sessionmaker, claim, prices)),
+                checkpoint_sink(_checkpoint_recorder(sessionmaker, claim, scope)),
+            ):
                 await step.run(session, task, step_ctx)
             await session.flush()  # StaleDataError here if the step dirtied the row and a webhook won
             # The version the row must have now: ours after our own UPDATE, else the claimed one.
@@ -313,6 +336,19 @@ def _usage_recorder(sessionmaker: Sessionmaker, claim: Claim, prices: Mapping[st
     return record
 
 
+def _checkpoint_recorder(sessionmaker: Sessionmaker, claim: Claim, scope: int) -> CheckpointSink:
+    """Step checkpoints (``services.checkpoints``), each in its own short transaction like usage,
+    so a failed step's retry can resume from it. Never touches the ``tasks`` row."""
+
+    async def record(name: str, data: Mapping[str, Any]) -> None:
+        payload = checkpoint_payload(name, data, state=claim.state, scope=scope)
+        async with sessionmaker() as session:
+            session.add(_event(claim, CHECKPOINT_KIND, **payload))
+            await session.commit()
+
+    return record
+
+
 def gateway_usage_recorder(
     sessionmaker: Sessionmaker, prices: Mapping[str, ModelPrice], worker_id: str
 ) -> GatewayUsageSink:
@@ -412,6 +448,16 @@ async def _write_failure(
                 worker_id=claim.worker_id,
             )
             result = RunResult(claim.task_id, Outcome.APP_PAUSED, failure.error, task.not_before, pause)
+        elif failure.kind == "fatal":
+            # A safety check failed (e.g. a credential in a clone's config, a tampered download):
+            # never retried, and not BLOCKED either (a re-trigger must start fresh, ADR-0010).
+            record_event(session, task, "step.fatal", {"error": failure.error, "phase": phase})
+            await transition(
+                session, task, TaskState.FAILED, f"{claim.state.value} step failed a safety check: {failure.error}"
+            )
+            task.last_error = failure.error
+            log.error("worker.step_fatal", task_id=claim.task_id, error=failure.error)
+            result = RunResult(claim.task_id, Outcome.FAILED, failure.error)
         elif failure.kind == "permanent":
             # transition() resets attempts/not_before, so a human re-trigger (ADR-0010) starts
             # with a clean retry budget. Keep the error on the row for whoever unblocks it.

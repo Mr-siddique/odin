@@ -26,7 +26,10 @@ from odin.domain.states import TaskState
 from odin.github.app_auth import GitHubAppAuth
 from odin.github.client import GitHubGateway
 from odin.orchestrator.context import run_context_validation
+from odin.orchestrator.develop import DeveloperDeps, new_run_id, run_development
+from odin.services.checkpoints import Checkpoint
 from odin.services.github_access import client_for
+from odin.services.tasks import record_event, transition
 from odin.worker.leases import Claim
 
 Clock = Callable[[], datetime]
@@ -49,6 +52,9 @@ class WorkerDeps:
     settings: Settings
     github: GitHubResolver | None = None
     context_validator: ContextValidator | None = None
+    # The developer step's sandbox, Claude Code installer and branch publisher (ADR-0017). None =
+    # READY_TO_START / IMPLEMENTING are not registered (``worker.cli.worker_steps``).
+    developer: DeveloperDeps | None = None
     # Seconds between heartbeats; None = settings.worker_lease_seconds / 3. Tests shorten it.
     heartbeat_seconds: float | None = None
 
@@ -60,9 +66,13 @@ class StepContext:
     clock: Clock
     github: GitHubGateway | None
     context_validator: ContextValidator | None
+    developer: DeveloperDeps | None = None
     # Dollars recorded for the task before this step (``agent.usage`` events, ADR-0016), read by the
     # runner in its short read transaction. None when not computed (then the step queries it).
     task_spend_usd: float | None = None
+    # What an earlier attempt of this very step saved before it failed (``services.checkpoints``),
+    # read by the runner with the spend. None: start from scratch.
+    checkpoint: Checkpoint | None = None
 
     def now(self) -> datetime:
         return self.clock()
@@ -101,6 +111,38 @@ async def validate_context_step(session: AsyncSession, task: Task, ctx: StepCont
     )
 
 
+async def start_implementation_step(session: AsyncSession, task: Task, ctx: StepContext) -> None:
+    """READY_TO_START: hand the task to the developer (a quick step, so the task shows
+    IMPLEMENTING while Claude Code works; the long run is the IMPLEMENTING step)."""
+    record_event(session, task, "developer.queued", {"requirements_version": task.requirements_version})
+    await transition(session, task, TaskState.IMPLEMENTING, "developer starting")
+
+
+async def implement_step(session: AsyncSession, task: Task, ctx: StepContext) -> None:
+    """IMPLEMENTING: Claude Code in the sandbox, then Odin publishes the branch (ADR-0017)."""
+    if ctx.github is None:
+        raise WorkerConfigError("the developer step needs a GitHub client")
+    if ctx.developer is None:
+        raise WorkerConfigError("the developer step needs a sandbox (no developer dependencies configured)")
+    spent = ctx.task_spend_usd
+    if spent is None:
+        raise WorkerConfigError("the developer step needs the task's spend from the runner")
+    await run_development(
+        session,
+        task,
+        ctx.github,
+        ctx.developer,
+        ctx.settings,
+        spent_usd=spent,
+        run_id=new_run_id(ctx.claim.version),
+        checkpoint=ctx.checkpoint,
+    )
+
+
 def default_steps() -> dict[TaskState, Step]:
-    """The steps built so far (chunk 3b): context validation only."""
-    return {TaskState.VALIDATING_CONTEXT: Step(validate_context_step, needs_github=True)}
+    """Context validation (chunk 5) and the developer (chunk 6b)."""
+    return {
+        TaskState.VALIDATING_CONTEXT: Step(validate_context_step, needs_github=True),
+        TaskState.READY_TO_START: Step(start_implementation_step, needs_github=False),
+        TaskState.IMPLEMENTING: Step(implement_step, needs_github=True),
+    }

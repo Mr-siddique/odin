@@ -8,6 +8,7 @@ from typing import Any, Protocol
 from urllib.parse import quote
 
 import httpx
+from pydantic import SecretStr
 
 from odin.github.app_auth import GitHubAppAuth
 
@@ -118,6 +119,11 @@ class GitHubGateway(Protocol):
         its paths are absent; any other error (including on the root) is raised."""
         ...
 
+    async def git_token(self) -> SecretStr:
+        """A token for git over HTTPS as this installation (host-side clone and push of Odin's
+        branch, ADR-0014/0017). Never passed into a sandbox."""
+        ...
+
 
 class InstallationTokenAuth(httpx.Auth):
     """Adds ``Authorization: Bearer <installation token>``; on a 401, refreshes once and retries."""
@@ -128,6 +134,9 @@ class InstallationTokenAuth(httpx.Auth):
 
     def __repr__(self) -> str:
         return f"InstallationTokenAuth(installation_id={self._installation_id})"
+
+    async def token(self) -> str:
+        return await self._auth.installation_token(self._installation_id)
 
     async def async_auth_flow(self, request: httpx.Request) -> AsyncGenerator[httpx.Request, httpx.Response]:
         token = await self._auth.installation_token(self._installation_id)
@@ -254,6 +263,10 @@ class GitHubClient:
     async def create_issue_comment(self, repo_full_name: str, number: int, body: str) -> int:
         resp = await self._request("POST", f"/repos/{repo_full_name}/issues/{number}/comments", json={"body": body})
         return int(resp.json()["id"])
+
+    async def git_token(self) -> SecretStr:
+        """The installation token (cached by ``GitHubAppAuth``, refreshed with < 5 minutes left)."""
+        return SecretStr(await self._token_auth.token())
 
     async def find_agent_docs(self, repo_full_name: str, paths: Sequence[str], *, min_bytes: int = 1) -> list[RepoFile]:
         """One contents-API listing per directory holding a configured path (the root always first),

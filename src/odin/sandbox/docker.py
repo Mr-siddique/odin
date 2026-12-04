@@ -47,7 +47,7 @@ from odin.sandbox.detect import (
     resolve_profile,
 )
 from odin.sandbox.errors import SandboxError, SandboxInfraError
-from odin.sandbox.gateway import GatewayConfig, GatewayUsage, GatewayUsageSink, LlmGateways
+from odin.sandbox.gateway import GatewayConfig, GatewayLedger, GatewayUsage, GatewayUsageSink, LlmGateways
 from odin.sandbox.network import NetworkConfig, SandboxNetworks
 from odin.sandbox.process import ProcessRunner, ProcResult, SubprocessRunner, docker_env
 from odin.sandbox.protocols import ExecResult, WorkspaceSpec
@@ -73,9 +73,14 @@ _WRITE_SCRIPT = 'mkdir -p -- "$(dirname -- "$1")" && cat > "$1"'
 # would block or never end). ``head -c`` caps what is read even if the file grows.
 _READ_SCRIPT = '[ -e "$1" ] || exit 3; [ -f "$1" ] || exit 4; exec head -c "$2" -- "$1"'
 _READ_MISSING, _READ_NOT_REGULAR = 3, 4
-# Prints the bundle's size, so an oversized bundle is refused before ``docker cp`` copies it.
+# Args: branch, base (default-branch head), workspace, output, start (the branch head the run
+# started from). Exit 3 = nothing new: the tip is still the start head (review 6b H1: on a resumed
+# branch "commits since base" counts the earlier runs' work), or it has nothing beyond the default
+# branch. The bundle holds every branch commit beyond ``base`` (the publisher's fresh clone has
+# ``base``). Prints the bundle's size, so an oversized bundle is refused before ``docker cp``.
 _EXPORT_SCRIPT = (
-    'set -e; cd "$3"; n=$(git rev-list --count "$2..refs/heads/$1"); '
+    'set -e; cd "$3"; tip=$(git rev-parse --verify "refs/heads/$1^{commit}"); '
+    'if [ "$tip" = "$5" ]; then exit 3; fi; n=$(git rev-list --count "$2..$tip"); '
     'if [ "$n" = 0 ]; then exit 3; fi; rm -f "$4"; git bundle create -q "$4" "refs/heads/$1" "^$2"; '
     'wc -c < "$4"'
 )
@@ -257,7 +262,7 @@ class DockerWorkspace:
         self._network = network
         self._gateways = gateways
         self._gateway = gateway
-        self._gateway_usage: list[GatewayUsage] | None = None
+        self._gateway_ledger: GatewayLedger | None = None
         self._llm_budget_usd = llm_budget_usd
         self._name = name
         self._branch = clone.branch
@@ -452,7 +457,7 @@ class DockerWorkspace:
     async def export_bundle(self, dest: Path) -> bool:
         marked, exec_id = await self._run_marked(
             _EXPORT_SCRIPT,
-            [self._branch, self._base_sha, self._cfg.workspace_dir, _EXPORT_PATH],
+            [self._branch, self._base_sha, self._cfg.workspace_dir, _EXPORT_PATH, self._head_sha],
             timeout=self._cfg.docker_timeout_seconds,
         )
         res = marked.res
@@ -485,21 +490,38 @@ class DockerWorkspace:
         await asyncio.to_thread(dest.write_bytes, data)
         return True
 
+    async def add_archive(self, tar_path: Path) -> None:
+        if self._destroyed:
+            raise SandboxInfraError("workspace was destroyed")
+        # No ``--archive``: plain ``docker cp`` keeps the tar's owners (root for Odin's tools);
+        # ``--archive`` would chown every entry to the container's user (QA-6b F2).
+        await self._cli.check("docker cp (archive)", ["cp", "-", f"{self._name}:/"], stdin=tar_path)
+
+    async def llm_gateway_events(self) -> list[dict[str, object]]:
+        if self._gateways is None or self._gateway is None:
+            return []
+        return await self._gateways.log_events(self._gateway)
+
     @property
     def llm_gateway(self) -> str | None:
         return self._gateway
 
-    async def llm_usage(self) -> list[GatewayUsage]:
-        """The run's metered LLM requests so far (ADR-0016); [] without a gateway. After
-        ``destroy`` it returns what was collected right before the gateway was removed. Never
-        reports an unknown spend as zero: if the gateway's records can't be read at all, one
-        ``spend_unknown`` record charges the run's whole LLM budget (QA-6a F3)."""
+    async def llm_ledger(self) -> GatewayLedger:
+        """The run's metered LLM requests so far (ADR-0016) and the gateway's budget stop, from one
+        read of its usage file; empty without a gateway. After ``destroy`` it returns what was
+        collected right before the gateway was removed. Never reports an unknown spend as zero: if
+        the gateway's records can't be read at all, one ``spend_unknown`` record charges the run's
+        whole LLM budget (QA-6a F3), and the budget stop is unknown (None)."""
         if self._gateways is None or self._gateway is None:
-            return list(self._gateway_usage or [])
+            return self._gateway_ledger or GatewayLedger(usage=[])
         try:
-            return await self._gateways.read_usage(self._gateway, self._run_id)
+            return await self._gateways.read_ledger(self._gateway, self._run_id)
         except SandboxError as exc:
-            return [self._spend_unknown(exc)]
+            return GatewayLedger(usage=[self._spend_unknown(exc)])
+
+    async def llm_usage(self) -> list[GatewayUsage]:
+        """``llm_ledger``'s usage records."""
+        return list((await self.llm_ledger()).usage)
 
     def _spend_unknown(self, exc: Exception) -> GatewayUsage:
         assert self._gateways is not None
@@ -523,13 +545,13 @@ class DockerWorkspace:
             return
         if self._gateways is not None and self._gateway is not None:
             try:
-                self._gateway_usage = await self._gateways.read_usage(self._gateway, self._run_id)
+                self._gateway_ledger = await self._gateways.read_ledger(self._gateway, self._run_id)
             except SandboxError as exc:
                 # The gateway is the only holder of the run's records: stop it (the key leaves
                 # memory) but keep it, so they can still be copied out (a later ``llm_usage``, or
                 # the startup sweep, which records them before removing it, replacing this
                 # stand-in); until then the run's spend counts as its whole budget.
-                self._gateway_usage = [self._spend_unknown(exc)]
+                self._gateway_ledger = GatewayLedger(usage=[self._spend_unknown(exc)])
                 try:
                     await self._gateways.stop(self._gateway)
                 except SandboxError as stop_exc:

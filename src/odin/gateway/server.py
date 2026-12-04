@@ -94,8 +94,14 @@ PRICE_NEUTRAL_VALUES: Mapping[str, tuple[str, ...]] = {
     "inference_geo": ("global",),
     "service_tier": ("auto", "standard_only"),
 }
-# Kinds of accounting records written to ``usage_file``.
-ACCOUNTING_KINDS = frozenset({"started", "usage", "unbilled"})
+# Kinds of accounting records written to ``usage_file``. ``budget_stop``: the first budget refusal
+# (402), recorded durably so Odin sees it however much the sandbox floods the log (QA-6b F3).
+ACCOUNTING_KINDS = frozenset({"started", "usage", "unbilled", "budget_stop"})
+# 402 reasons that mean "this run's budget is spent" (Odin's ``agents.claude_code`` reads them).
+BUDGET_REASONS = frozenset({"budget_exhausted", "budget_insufficient", "ledger_full"})
+# ``refused`` log lines per gateway run; later refusals are counted, not logged (a sandbox
+# can't flood the log). The budget stop is in the usage file whatever happens to the log.
+MAX_LOGGED_REFUSALS = 1000
 # ``basis`` of a usage record: how its cost was established.
 BASIS_METERED = "metered"  # the API's usage
 BASIS_CONSERVATIVE = "conservative"  # sent, usage never arrived: input + max_tokens of output
@@ -802,6 +808,8 @@ class Gateway:
         self.seq = 0  # usage records written
         self.ledger_failed = False
         self.ledger_bytes = 0
+        self.budget_stopped = False  # the ``budget_stop`` record was written
+        self.refusals = 0
         if cfg.usage_file:
             with contextlib.suppress(OSError):
                 self.ledger_bytes = os.path.getsize(cfg.usage_file)
@@ -830,7 +838,7 @@ class Gateway:
                 ) as exc:
                     # Final (413 included: the same body would be refused again, ADR-0016).
                     status = exc.status if isinstance(exc, HttpError) else 400
-                    emit({LOG_KEY: "refused", "status": status, "reason": "malformed_request"})
+                    self._log_refusal(status, "malformed_request")
                     await _respond(
                         writer,
                         status,
@@ -874,7 +882,10 @@ class Gateway:
             await self._forward(admitted.fwd, writer, admitted)
 
     async def _refuse(self, writer: asyncio.StreamWriter, r: Refusal) -> None:
-        emit({LOG_KEY: "refused", "status": r.status, "reason": r.reason})
+        if r.status == 402 and r.reason in BUDGET_REASONS and not self.budget_stopped:
+            self.budget_stopped = True
+            self._ledger({LOG_KEY: "budget_stop", "run_id": self.cfg.run_id, "status": 402, "reason": r.reason})
+        self._log_refusal(r.status, r.reason)
         if r.retry_after is None:
             # ``x-should-retry: false``: Claude Code must not retry a final refusal (it would loop).
             extra = [("x-should-retry", "false")]
@@ -882,6 +893,13 @@ class Gateway:
             # Transient: Claude Code retries it (integer seconds; above 60 it would give up at once).
             extra = [("retry-after", str(r.retry_after)), ("x-should-retry", "true")]
         await _respond(writer, r.status, _error_body(r.error_type, r.message), "application/json", extra)
+
+    def _log_refusal(self, status: int, reason: str) -> None:
+        self.refusals += 1
+        if self.refusals <= MAX_LOGGED_REFUSALS:
+            emit({LOG_KEY: "refused", "status": status, "reason": reason})
+        elif self.refusals == MAX_LOGGED_REFUSALS + 1:
+            emit({LOG_KEY: "refusals_not_logged", "after": MAX_LOGGED_REFUSALS})
 
     # -- admission ----------------------------------------------------------------------------
 

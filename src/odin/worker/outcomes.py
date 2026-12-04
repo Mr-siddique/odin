@@ -11,6 +11,7 @@ from odin.agents.errors import AgentError
 from odin.github.app_auth import GitHubAppAuthError, InvalidRepoName
 from odin.github.errors import classify_response
 from odin.redaction import redact_secrets
+from odin.sandbox.errors import SandboxError, SandboxSecurityError
 from odin.worker.steps import WorkerConfigError
 
 ERROR_MAX_CHARS = 500
@@ -44,7 +45,8 @@ class RunResult:
     pause_seconds: float | None = None
 
 
-FailureKind = Literal["transient", "permanent", "app"]
+# ``fatal``: a safety check failed; FAILED at once, never retried (ADR-0017).
+FailureKind = Literal["transient", "permanent", "app", "fatal"]
 Phase = Literal["github", "step"]
 
 
@@ -83,6 +85,9 @@ def classify_failure(exc: BaseException, *, phase: Phase, now: float) -> Failure
       ``find_repo_installation``). Any other ValueError (a JSON decode error, a pydantic
       ValidationError) is unexpected, hence transient, in either phase.
 
+    - ``SandboxSecurityError`` (ADR-0017): fatal, FAILED at once. Other ``SandboxError``: its
+      ``transient`` flag (permanent = BLOCKED).
+
     - ``AgentError`` (ADR-0013): its own ``kind`` and ``retry_after``. Agents translate their
       SDK's errors (Anthropic: 401/402/403/404/spend cap → app; 429/5xx/529/network → transient;
       413/"prompt is too long" → permanent; other 4xx → transient, logged as error) and unusable
@@ -113,4 +118,10 @@ def classify_failure(exc: BaseException, *, phase: Phase, now: float) -> Failure
         return Failure("transient", error)
     if isinstance(exc, InvalidRepoName):
         return Failure("permanent", error)
+    if isinstance(exc, SandboxSecurityError):
+        return Failure("fatal", error)
+    if isinstance(exc, SandboxError):
+        # Infrastructure (Docker, image, clone/push remote): its own ``transient`` flag. A
+        # non-transient one (bad image, branch moved by someone else) needs a human: BLOCKED.
+        return Failure("transient" if exc.transient else "permanent", error)
     return Failure("transient", error, unexpected=True)

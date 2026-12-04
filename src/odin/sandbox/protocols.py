@@ -6,7 +6,7 @@ from typing import Protocol
 
 from odin.sandbox.clone import CloneSource
 from odin.sandbox.detect import SandboxOverrides, StackProfile
-from odin.sandbox.gateway import GatewayUsage
+from odin.sandbox.gateway import GatewayLedger, GatewayUsage
 
 
 @dataclass(frozen=True)
@@ -80,17 +80,40 @@ class Workspace(Protocol):
 
     async def export_bundle(self, dest: Path) -> bool:
         """Write a git bundle of the branch's commits since ``base_sha`` to ``dest`` on the host.
-        False if there is nothing to export. The bundle is untrusted data (ADR-0014).
+        The bundle is untrusted data (ADR-0014).
 
-        True means "the branch has commits since ``base_sha``", **not** "something changed in this
-        run": on a resumed branch (``resumed``) the earlier runs' commits count too. Chunk 10 must
-        compare the bundle's branch tip with ``head_sha`` to tell whether this run committed
-        anything. The bundle's size is checked inside the container before it is copied out."""
+        False ("nothing new") if the branch tip is still ``head_sha`` (the run committed nothing;
+        on a resumed branch the earlier runs' commits do not count, review 6b H1) or has no commit
+        beyond ``base_sha``. True does not prove the tip descends from ``head_sha`` (the agent may
+        have rewritten the branch): the publisher checks that on a clean clone. The bundle's size
+        is checked inside the container before it is copied out."""
+        ...
+
+    async def add_archive(self, tar_path: Path) -> None:
+        """Extract an **Odin-built** tar at the container's root, keeping the tar's owners and
+        modes (plain ``docker cp``; ``--archive`` would chown everything to the sandbox user).
+        Used to install tools (Claude Code, ADR-0017) before any repository code runs. Never pass
+        a tar derived from repository content."""
+        ...
+
+    async def llm_gateway_events(self) -> list[dict[str, object]]:
+        """Diagnostics only: the run's LLM gateway log events other than accounting records
+        (``refused`` with ``status``/``reason``, ``betas_stripped``, ``max_tokens_lowered``, ...)
+        among the log's last lines, oldest first, from the gateway's own log (not the sandbox's
+        output). [] without a gateway or once it was removed. Only numbers and short single-line
+        strings. Never the basis of a decision: the sandbox can flood the log (the budget stop is
+        read from ``llm_ledger``)."""
         ...
 
     @property
     def llm_gateway(self) -> str | None:
         """The run's LLM gateway container (``ANTHROPIC_BASE_URL`` host), None without one."""
+        ...
+
+    async def llm_ledger(self) -> GatewayLedger:
+        """``llm_usage``'s records and the gateway's durable ``budget_stop`` record (its first
+        budget refusal; None if none, or if the records could not be read), from one read of the
+        gateway's usage file, which the sandbox can neither write nor flood."""
         ...
 
     async def llm_usage(self) -> list[GatewayUsage]:
