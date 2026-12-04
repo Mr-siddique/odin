@@ -30,6 +30,8 @@ LIMIT_ENDS = frozenset({RunEnd.BUDGET, RunEnd.TIMEOUT, RunEnd.MAX_TURNS})
 STOPPED_PLACEHOLDERS = frozenset({"reason", "spent", "budget", "progress", "label"})
 NO_CHANGES_PLACEHOLDERS = frozenset({"label"})
 PUSH_REJECTED_PLACEHOLDERS = frozenset({"reason", "label"})
+FAILED_PLACEHOLDERS = frozenset({"reason", "spent", "budget", "progress", "label"})
+EDIT_RELABEL_PLACEHOLDERS = frozenset({"progress", "label"})
 
 DEFAULT_STOPPED_COMMENT = (
     "Odin stopped working on this issue before it finished: {reason}. It has spent ${spent} of its "
@@ -47,6 +49,34 @@ DEFAULT_PUSH_REJECTED_COMMENT = (
     "no pull request was opened. Once the cause is dealt with (or the issue is edited so the change avoids "
     "it), a maintainer can remove and re-add the {label} label to try again."
 )
+
+DEFAULT_FAILED_COMMENT = (
+    "Odin stopped working on this issue: {reason}. It has spent ${spent} of its ${budget} budget. {progress} "
+    "No pull request was opened, and Odin will not run the developer agent again by itself. A maintainer can "
+    "remove and re-add the {label} label to try again."
+)
+
+# Decision 23: an issue edit never starts Claude Code. When the re-check after an edit passes, Odin
+# posts this and BLOCKS; re-adding the label resumes from the branch.
+DEFAULT_EDIT_RELABEL_COMMENT = (
+    "The issue changed, so Odin checked it again. It is clear enough to work on, but an edit does not "
+    "start Odin's developer agent by itself. {progress} A maintainer can remove and re-add the {label} "
+    "label to let Odin continue."
+)
+
+# Why a run ended in the failed comment (decision 22: no automatic re-run of Claude Code). Keys are
+# ``PendingOutcome.failure`` / ``push_failed`` values in ``orchestrator.develop``; fixed phrases.
+FAILURE_REASONS = {
+    "agent_error": "the developer agent (Claude Code) ended with an error",
+    "interrupted": (
+        "its run was interrupted (the worker stopped or lost the task while the developer agent was working)"
+    ),
+    "export_error": (
+        "its work could not be saved from the sandbox (for example the change is larger than Odin accepts, "
+        "or the worker's disk failed)"
+    ),
+    "push_error": "its work could not be pushed to GitHub",
+}
 
 # ``{reason}`` of the push-rejected comment, per ``sandbox.push.REJECTION_KINDS``: fixed phrases, never
 # GitHub's own message (it can quote repository paths and commit text; that goes to the event only).
@@ -104,9 +134,14 @@ class Progress:
     branch_span: str  # the branch name, already a safe code span
     pushed: bool
     commits: int  # commits on the branch beyond the default branch
+    # Odin does not know what the branch holds (an interrupted run; earlier runs' work): point at it
+    # instead of claiming nothing was saved (QA-22 F3).
+    unknown: bool = False
 
 
 def progress_text(p: Progress) -> str:
+    if p.unknown:
+        return f"Any work that reached GitHub is on the branch {p.branch_span}."
     if not p.pushed or p.commits == 0:
         return "No changes were saved."
     plural = "s" if p.commits != 1 else ""
@@ -136,3 +171,27 @@ def render_push_rejected(template: str, *, kind: str, label: str) -> str:
     return check_template(template, PUSH_REJECTED_PLACEHOLDERS, "push-rejected comment").format(
         reason=reason, label=label
     )
+
+
+def render_failed(
+    template: str, *, failure: str, spent_usd: float, budget_usd: float, progress: Progress, label: str
+) -> str:
+    """``failure``: a ``FAILURE_REASONS`` key (unknown = ``agent_error``). ``label`` must already be
+    a safe code span."""
+    reason = FAILURE_REASONS.get(failure, FAILURE_REASONS["agent_error"])
+    return check_template(template, FAILED_PLACEHOLDERS, "failed comment").format(
+        reason=reason,
+        spent=f"{spent_usd:.2f}",
+        budget=f"{budget_usd:.2f}",
+        progress=progress_text(progress),
+        label=label,
+    )
+
+
+def render_edit_relabel(template: str, *, branch_span: str | None, label: str) -> str:
+    """Decision 23. ``branch_span``: Odin's branch as a safe code span if it holds work, else None.
+    ``label`` must already be a safe code span."""
+    progress = (
+        f"The work so far is on the branch {branch_span}." if branch_span else "Nothing has been implemented yet."
+    )
+    return check_template(template, EDIT_RELABEL_PLACEHOLDERS, "edit comment").format(progress=progress, label=label)

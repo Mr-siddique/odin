@@ -17,13 +17,15 @@ from odin.config import Settings
 from odin.db.models import Clarification, Task, utcnow
 from odin.domain.agent_docs import DEFAULT_COMMENT_TEMPLATE, ready_docs, render_comment_template
 from odin.domain.budget import budget_exhausted, render_budget_comment
+from odin.domain.developer import render_edit_relabel
 from odin.domain.states import TaskState
 from odin.domain.trust import is_trusted_commenter
 from odin.github.client import GitHubGateway, IssueSnapshot, RepoFile
 from odin.orchestrator.comments import CLARIFICATION_MARKER, comment_link, is_odin_identity
 from odin.orchestrator.reminders import schedule_reminders
+from odin.sandbox.clone import branch_for_issue
 from odin.services.budget import budget_for, task_spend
-from odin.services.tasks import ensure_not_superseded, record_event, transition
+from odin.services.tasks import current_trigger, ensure_not_superseded, record_event, transition
 
 log = structlog.get_logger()
 
@@ -228,6 +230,13 @@ async def run_context_validation(
 ) -> None:
     """Evaluate the *complete* latest issue context and move the task on. Caller commits.
 
+    Decision 23: when the context is sufficient but the current validation was started by an issue
+    edit (not the label or ``/odin``; ``services.tasks.current_trigger``), the task does not go on
+    to the developer: one comment (``ODIN_EDIT_RELABEL_COMMENT``) and BLOCKED; re-adding the label
+    resumes. Replies to Odin's questions keep the trigger they answer. The comment names
+    ``odin/issue-<n>`` if that branch exists on GitHub (read here: a run superseded by the edit
+    still pushed its work, but its step could not record it), and the task records its head.
+
     ``spent_usd`` is the task's spend so far (the worker reads it before the step, ADR-0016); None
     = query it here. A task whose budget is used up gets a comment and goes to BLOCKED without a
     Claude call.
@@ -314,15 +323,27 @@ async def run_context_validation(
         return
 
     if verdict.sufficient and not verdict.conflicts:
-        task.validated_requirements = {
-            "issue_type": verdict.issue_type,
-            "requirements": verdict.requirements,
-            "acceptance_criteria": verdict.acceptance_criteria,
-        }
-        task.requirements_version += 1
-        if task.branch_name:
-            # Re-validated after a mid-run edit: the developer resumes this branch with the delta.
-            record_event(session, task, "requirements.revised", {"requirements_version": task.requirements_version})
+        if await current_trigger(session, task.id) == "edit":
+            # Decision 23: an edit never starts Claude Code. Posted before any task field changes
+            # (an autoflush would make the check see this step's own version bump).
+            branch = branch_for_issue(task.issue_number)
+            head = await github.branch_head(task.repository.full_name, branch)
+            body = f"{CLARIFICATION_MARKER}\n" + render_edit_relabel(
+                settings.edit_relabel_comment_template(),
+                branch_span=code_span(branch) if head else None,
+                label=code_span(task.repository.trigger_label),
+            )
+            await ensure_not_superseded(session, task.id, claimed_version)
+            comment_id = await github.create_issue_comment(task.repository.full_name, task.issue_number, body)
+            session.add(Clarification(task_id=task.id, kind="edit_relabel", github_comment_id=comment_id, body=body))
+            record_event(session, task, "context.edit_relabel_posted", {"comment_id": comment_id, "head_sha": head})
+            if head:
+                # Review 22 M2: the superseded run's push is recorded here (its own step could not).
+                task.branch_name, task.head_sha = branch, head
+            _accept_requirements(session, task, verdict)
+            await transition(session, task, TaskState.BLOCKED, "issue edited: waiting for the label to continue")
+            return
+        _accept_requirements(session, task, verdict)
         await transition(session, task, TaskState.READY_TO_START, "context sufficient")
         return
 
@@ -370,3 +391,17 @@ async def run_context_validation(
 
     await transition(session, task, TaskState.WAITING_FOR_CONTEXT, "clarification requested")
     schedule_reminders(task, now, settings.clarification_reminder_delays_hours)
+
+
+def _accept_requirements(session: AsyncSession, task: Task, verdict: ContextVerdict) -> None:
+    """Record the validated requirements (a new ``requirements_version``: approvals given before
+    are void, ADR-0006/0005)."""
+    task.validated_requirements = {
+        "issue_type": verdict.issue_type,
+        "requirements": verdict.requirements,
+        "acceptance_criteria": verdict.acceptance_criteria,
+    }
+    task.requirements_version += 1
+    if task.branch_name:
+        # Re-validated after a mid-run edit: the developer resumes this branch with the delta.
+        record_event(session, task, "requirements.revised", {"requirements_version": task.requirements_version})

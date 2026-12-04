@@ -23,6 +23,7 @@ from odin.agents.protocols import ContextValidator
 from odin.config import Settings
 from odin.db.models import Repository, Task
 from odin.domain.states import TaskState
+from odin.failures import WorkerConfigError as WorkerConfigError
 from odin.github.app_auth import GitHubAppAuth
 from odin.github.client import GitHubGateway
 from odin.orchestrator.context import run_context_validation
@@ -35,14 +36,6 @@ from odin.worker.leases import Claim
 Clock = Callable[[], datetime]
 # Resolves the GitHub client for a repository inside a short transaction the worker commits.
 GitHubResolver = Callable[[AsyncSession, Repository], Awaitable[GitHubGateway]]
-
-
-class WorkerConfigError(RuntimeError):
-    """The worker is missing something a step needs (a GitHub resolver, an agent).
-
-    Treated as App-wide: the worker logs it at critical level and pauses claiming, instead of
-    failing every task one by one.
-    """
 
 
 @dataclass(frozen=True)

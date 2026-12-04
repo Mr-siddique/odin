@@ -17,9 +17,13 @@ from odin.domain.agent_docs import (
 )
 from odin.domain.budget import DEFAULT_BUDGET_COMMENT, check_budget_comment_template
 from odin.domain.developer import (
+    DEFAULT_EDIT_RELABEL_COMMENT,
+    DEFAULT_FAILED_COMMENT,
     DEFAULT_NO_CHANGES_COMMENT,
     DEFAULT_PUSH_REJECTED_COMMENT,
     DEFAULT_STOPPED_COMMENT,
+    EDIT_RELABEL_PLACEHOLDERS,
+    FAILED_PLACEHOLDERS,
     NO_CHANGES_PLACEHOLDERS,
     PUSH_REJECTED_PLACEHOLDERS,
     STOPPED_PLACEHOLDERS,
@@ -251,6 +255,21 @@ class Settings(BaseSettings):
     # retry). Empty = built-in text. Placeholders: {reason} (Odin's fixed phrase for the kind of
     # rejection, never GitHub's message), {label}.
     developer_push_rejected_comment: str = ""
+    # Decision 22: Odin never re-runs Claude Code by itself. Comment when a run failed after Claude
+    # Code started (an error, an interrupted run) or its work could not be pushed (the push failed
+    # for good or after all its tries): the work so far is pushed if possible, then BLOCKED. Empty =
+    # built-in text. Placeholders: {reason} (Odin's fixed phrase), {spent}, {budget}, {progress},
+    # {label}.
+    developer_failed_comment: str = ""
+    # Decision 23: an issue edit never starts Claude Code. Comment when the context re-check after an
+    # edit passes: the task goes to BLOCKED and a maintainer re-adds the label to continue. Empty =
+    # built-in text. Placeholders: {progress} (Odin's sentence about the branch), {label}.
+    edit_relabel_comment: str = ""
+    # Decision 22: the push of a run's branch is retried inside the step (the bundle only exists
+    # there), never by re-running Claude Code: this many tries in all for a transient failure
+    # (network, timeout, GitHub 5xx), this many seconds apart. Then: comment + BLOCKED.
+    developer_push_attempts: int = Field(default=3, ge=1, le=10)
+    developer_push_retry_seconds: float = Field(default=10, ge=0, le=300)
 
     # Claude Code, the developer agent's CLI (ADR-0017). The worker downloads this pinned version's
     # standalone Linux binary once (verified against the release manifest's SHA-256) into the cache
@@ -505,6 +524,20 @@ class Settings(BaseSettings):
     def _no_changes_comment(cls, value: str) -> str:
         return check_template(value, NO_CHANGES_PLACEHOLDERS, "ODIN_DEVELOPER_NO_CHANGES_COMMENT")
 
+    @field_validator("developer_failed_comment")
+    @classmethod
+    def _failed_comment(cls, value: str) -> str:
+        return check_template(value, FAILED_PLACEHOLDERS, "ODIN_DEVELOPER_FAILED_COMMENT")
+
+    @field_validator("edit_relabel_comment")
+    @classmethod
+    def _edit_relabel_comment(cls, value: str) -> str:
+        return check_template(value, EDIT_RELABEL_PLACEHOLDERS, "ODIN_EDIT_RELABEL_COMMENT")
+
+    def edit_relabel_comment_template(self) -> str:
+        text = self.edit_relabel_comment
+        return text if text.strip() else DEFAULT_EDIT_RELABEL_COMMENT
+
     @field_validator("developer_push_rejected_comment")
     @classmethod
     def _push_rejected_comment(cls, value: str) -> str:
@@ -513,6 +546,10 @@ class Settings(BaseSettings):
     def push_rejected_comment_template(self) -> str:
         text = self.developer_push_rejected_comment
         return text if text.strip() else DEFAULT_PUSH_REJECTED_COMMENT
+
+    def failed_comment_template(self) -> str:
+        text = self.developer_failed_comment
+        return text if text.strip() else DEFAULT_FAILED_COMMENT
 
     def stopped_comment_template(self) -> str:
         return self.developer_stopped_comment if self.developer_stopped_comment.strip() else DEFAULT_STOPPED_COMMENT

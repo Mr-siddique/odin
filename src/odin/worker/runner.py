@@ -39,11 +39,13 @@ from odin.db.models import Task, TaskEvent
 from odin.domain.backoff import retry_delay_seconds
 from odin.domain.pricing import ModelPrice
 from odin.domain.states import TaskState
+from odin.failures import Phase, classify_failure, describe_error
 from odin.github.client import GitHubGateway
 from odin.sandbox.gateway import GatewayUsage, GatewayUsageSink
 from odin.services.budget import record_usage, task_spend
 from odin.services.checkpoints import (
     CHECKPOINT_KIND,
+    CheckpointRefused,
     CheckpointSink,
     checkpoint_payload,
     checkpoint_scope,
@@ -52,7 +54,7 @@ from odin.services.checkpoints import (
 )
 from odin.services.tasks import TaskSuperseded, is_superseded, record_event, transition
 from odin.worker.leases import Claim, as_utc, release_lease, renew_lease
-from odin.worker.outcomes import Outcome, Phase, RunResult, classify_failure, describe_error
+from odin.worker.outcomes import Outcome, RunResult
 from odin.worker.steps import Clock, Step, StepContext, StepRegistry, WorkerConfigError, WorkerDeps
 
 log = structlog.get_logger()
@@ -179,7 +181,7 @@ async def _run_step(
             await session.commit()
             with (
                 usage_sink(_usage_recorder(sessionmaker, claim, prices)),
-                checkpoint_sink(_checkpoint_recorder(sessionmaker, claim, scope)),
+                checkpoint_sink(_checkpoint_recorder(sessionmaker, claim, scope, clock)),
             ):
                 await step.run(session, task, step_ctx)
             await session.flush()  # StaleDataError here if the step dirtied the row and a webhook won
@@ -336,13 +338,32 @@ def _usage_recorder(sessionmaker: Sessionmaker, claim: Claim, prices: Mapping[st
     return record
 
 
-def _checkpoint_recorder(sessionmaker: Sessionmaker, claim: Claim, scope: int) -> CheckpointSink:
+def _checkpoint_recorder(sessionmaker: Sessionmaker, claim: Claim, scope: int, clock: Clock) -> CheckpointSink:
     """Step checkpoints (``services.checkpoints``), each in its own short transaction like usage,
-    so a failed step's retry can resume from it. Never touches the ``tasks`` row."""
+    so a failed step's retry can resume from it. Never writes the ``tasks`` row.
+
+    Every write is claim-checked (QA-22 F1, review 22 M1): in the same transaction, the task row is
+    read ``FOR UPDATE`` and must still be this claim's (lease owner, version, state) with an
+    unexpired lease by this worker's clock; otherwise ``CheckpointRefused`` and nothing is written.
+    The row lock keeps a concurrent claim or webhook from slipping in before the commit."""
 
     async def record(name: str, data: Mapping[str, Any]) -> None:
         payload = checkpoint_payload(name, data, state=claim.state, scope=scope)
         async with sessionmaker() as session:
+            held = await session.execute(
+                select(Task.id)
+                .where(
+                    Task.id == claim.task_id,
+                    Task.lease_owner == claim.worker_id,
+                    Task.version == claim.version,
+                    Task.state == claim.state,
+                    Task.lease_expires_at > as_utc(clock()),
+                )
+                .with_for_update()
+            )
+            if held.first() is None:
+                await session.rollback()
+                raise CheckpointRefused(f"task {claim.task_id} is no longer held by {claim.worker_id}")
             session.add(_event(claim, CHECKPOINT_KIND, **payload))
             await session.commit()
 

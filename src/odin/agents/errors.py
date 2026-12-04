@@ -1,7 +1,7 @@
 """Provider-neutral agent errors (ADR-0013).
 
 Concrete agents translate their SDK's exceptions into ``AgentError`` with a ``kind`` the worker
-understands, so ``worker.outcomes.classify_failure`` never imports a provider SDK (ADR-0004):
+understands, so ``odin.failures.classify_failure`` never imports a provider SDK (ADR-0004):
 
 - ``transient``: retry with backoff, bounded by ``worker_max_attempts`` (then FAILED);
 - ``permanent``: this task cannot proceed as it is; move it to BLOCKED with the reason;

@@ -124,6 +124,10 @@ class GitHubGateway(Protocol):
         branch, ADR-0014/0017). Never passed into a sandbox."""
         ...
 
+    async def branch_head(self, repo_full_name: str, branch: str) -> str | None:
+        """The commit ``refs/heads/<branch>`` points at, or None if the branch does not exist."""
+        ...
+
 
 class InstallationTokenAuth(httpx.Auth):
     """Adds ``Authorization: Bearer <installation token>``; on a 401, refreshes once and retries."""
@@ -267,6 +271,20 @@ class GitHubClient:
     async def git_token(self) -> SecretStr:
         """The installation token (cached by ``GitHubAppAuth``, refreshed with < 5 minutes left)."""
         return SecretStr(await self._token_auth.token())
+
+    async def branch_head(self, repo_full_name: str, branch: str) -> str | None:
+        """``GET /repos/{repo}/git/ref/heads/{branch}`` (exact match only; a 404 = no such branch).
+        Any other error is raised for ``classify_response``."""
+        path = "/".join(quote(seg, safe="") for seg in branch.split("/"))
+        try:
+            resp = await self._request("GET", f"/repos/{repo_full_name}/git/ref/heads/{path}")
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 404:
+                return None
+            raise
+        data = resp.json()
+        sha = (data.get("object") or {}).get("sha") if isinstance(data, dict) else None
+        return sha if isinstance(sha, str) else None
 
     async def find_agent_docs(self, repo_full_name: str, paths: Sequence[str], *, min_bytes: int = 1) -> list[RepoFile]:
         """One contents-API listing per directory holding a configured path (the root always first),

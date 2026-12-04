@@ -4,6 +4,7 @@ Handlers only record facts and move tasks into a state the worker picks up. They
 agents inline: webhooks must return fast and be safe to redeliver.
 """
 
+from datetime import datetime
 from typing import Any
 
 import structlog
@@ -13,14 +14,24 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.exc import StaleDataError
 
 from odin.config import Settings, get_settings
-from odin.db.models import Repository, Task, TaskTransition
+from odin.db.models import Repository, Task, TaskEvent, TaskTransition
 from odin.domain.commands import ODIN_COMMAND, has_odin_command
 from odin.domain.states import EXECUTION_STATES, TaskState
 from odin.domain.trust import can_start_task, is_trusted_commenter
 from odin.orchestrator.comments import is_odin_authored
-from odin.services.tasks import find_active_task, find_latest_task, record_event, reset_retry_budget, transition
+from odin.services.tasks import (
+    TRIGGER_EVENTS,
+    find_active_task,
+    find_latest_task,
+    record_event,
+    reset_retry_budget,
+    transition,
+)
 
 log = structlog.get_logger()
+
+# The intake events that start or unblock a task (decision 23's "label" trigger).
+TRIGGER_KINDS = tuple(kind for kind, trigger in TRIGGER_EVENTS.items() if trigger == "label")
 
 
 class _Unresolved:
@@ -153,7 +164,7 @@ async def handle_issue_labeled(
         issue,
         trigger="label",
         event_kind="intake.labeled",
-        event_data={"sender": sender},
+        event_data={"sender": sender, "github_at": _github_time(payload)},
         create_reason="agent label applied",
         unblock_reason="agent label re-applied: unblocked",
     )
@@ -260,6 +271,44 @@ def _sender(payload: dict[str, Any]) -> str | None:
     return (payload.get("sender") or {}).get("login")
 
 
+def _parse_time(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else None
+
+
+def _github_time(payload: dict[str, Any]) -> str | None:
+    """GitHub's own time of a trigger (review 22 L1): the latest of ``issue.updated_at`` and, for a
+    comment, ``comment.created_at``. GitHub's clock, so it compares with an edit's ``updated_at``
+    without Odin's clock skew."""
+    times = [t for t in (_parse_time((payload.get("issue") or {}).get("updated_at")),
+                         _parse_time((payload.get("comment") or {}).get("created_at"))) if t is not None]  # fmt: skip
+    return max(times).isoformat() if times else None
+
+
+async def _edit_predates_trigger(session: AsyncSession, task: Task, payload: dict[str, Any]) -> bool:
+    """Review 22 L1: GitHub does not deliver webhooks in order. An ``issues.edited`` whose
+    ``issue.updated_at`` is not later than the task's latest trigger (label, ``/odin``) was made
+    before it; its text is already in what the trigger's validation reads from GitHub, and it must
+    not turn that label-started validation into an edit-started one (decision 23)."""
+    edited_at = _parse_time((payload.get("issue") or {}).get("updated_at"))
+    if edited_at is None:
+        return False
+    stmt = (
+        select(TaskEvent.payload)
+        .where(TaskEvent.task_id == task.id, TaskEvent.kind.in_(TRIGGER_KINDS))
+        .order_by(TaskEvent.id.desc())
+        .limit(1)
+    )
+    latest = (await session.execute(stmt)).scalar_one_or_none()
+    trigger_at = _parse_time(latest.get("github_at")) if isinstance(latest, dict) else None
+    return trigger_at is not None and edited_at <= trigger_at
+
+
 async def _active_task_for(session: AsyncSession, payload: dict[str, Any], repo_arg: RepoArg) -> Task | None:
     repo = await _resolve(session, payload, repo_arg)
     if repo is None:
@@ -315,7 +364,11 @@ async def handle_issue_comment_created(
             issue,
             trigger="command",
             event_kind="intake.command",
-            event_data={"sender": _sender(payload), "comment_id": comment.get("id")},
+            event_data={
+                "sender": _sender(payload),
+                "comment_id": comment.get("id"),
+                "github_at": _github_time(payload),
+            },
             create_reason="/odin command",
             unblock_reason="/odin command: unblocked",
         )
@@ -354,6 +407,10 @@ async def handle_issue_edited(
     task = await _active_task_for(session, payload, repo)
     if task is None:
         return None
+    if await _edit_predates_trigger(session, task, payload):
+        log.info("intake.edit_predates_trigger", task_id=task.id)
+        record_event(session, task, "intake.edit_ignored", {"sender": _sender(payload), "reason": "predates_trigger"})
+        return task
 
     changed = sorted((payload.get("changes") or {}).keys())
     record_event(session, task, "intake.edited", {"sender": _sender(payload), "changed": changed})

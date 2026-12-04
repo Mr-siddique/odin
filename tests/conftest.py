@@ -176,6 +176,8 @@ class FakeGitHub:
         # is missing raises the same HTTPStatusError the real client would.
         self.tree: dict[str, Any] = dict(DEFAULT_REPO_TREE if tree is None else tree)
         self.contents_calls: list[str] = []
+        # Branches on "GitHub" (name -> head); the developer tests' fake publisher pushes here.
+        self.branches: dict[str, str] = {}
 
     async def find_agent_docs(self, repo_full_name: str, paths: Sequence[str], *, min_bytes: int = 1) -> list[RepoFile]:
         found: list[RepoFile] = []
@@ -193,6 +195,9 @@ class FakeGitHub:
 
     async def git_token(self) -> SecretStr:
         return SecretStr("ghs_fake-installation-token")
+
+    async def branch_head(self, repo_full_name: str, branch: str) -> str | None:
+        return self.branches.get(branch)
 
     async def get_issue_snapshot(self, repo_full_name: str, number: int) -> IssueSnapshot:
         return IssueSnapshot(

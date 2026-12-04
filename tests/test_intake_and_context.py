@@ -397,6 +397,7 @@ async def test_edit_during_implementation_interrupts_and_revalidates(
     task = await _validate(session, gh, ScriptedValidator(SUFFICIENT), settings)
     await transition(session, task, TaskState.IMPLEMENTING, "worker claimed")
     task.branch_name = "odin/issue-7"
+    gh.branches["odin/issue-7"] = "b" * 40  # the developer pushed work to it
     await session.commit()
     claimed_version = task.version
 
@@ -407,12 +408,24 @@ async def test_edit_during_implementation_interrupts_and_revalidates(
     assert await is_superseded(session, task.id, claimed_version)
     assert "requirements.changed" in await _events(session)
 
-    # Re-validation succeeds -> READY_TO_START with a new requirements version; branch is kept.
+    # Re-validation succeeds, but an edit never starts the developer (decision 23): a new
+    # requirements version, the branch is kept, one comment, BLOCKED.
     task = await _validate(session, gh, ScriptedValidator(SUFFICIENT), settings)
-    assert task.state is TaskState.READY_TO_START
+    assert task.state is TaskState.BLOCKED
     assert task.requirements_version == 2
     assert task.branch_name == "odin/issue-7"
     assert "requirements.revised" in await _events(session)
+    (body,) = gh.posted
+    assert body.startswith(CLARIFICATION_MARKER) and "`odin/issue-7`" in body
+    assert "remove and re-add the `agent` label" in body
+    assert await _kinds(session) == ["edit_relabel"]
+
+    # Re-adding the label resumes: the next check leads to the developer, on the same branch.
+    await send_webhook(client, "issues", issue_payload("labeled"), "d2")
+    assert (await _task(session)).state is TaskState.VALIDATING_CONTEXT
+    task = await _validate(session, gh, ScriptedValidator(SUFFICIENT), settings)
+    assert task.state is TaskState.READY_TO_START and task.branch_name == "odin/issue-7"
+    assert len(gh.posted) == 1
 
 
 async def test_edit_while_waiting_triggers_revalidation(

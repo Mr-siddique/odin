@@ -4,9 +4,10 @@ Chunk 3b is the core (claim, lease, run one step, outcomes). Chunk 3c adds the p
 (``loop.Worker``), the reminder job (``reminders``) and the ``odin-worker`` CLI (``cli``).
 """
 
+from odin.failures import Failure, classify_failure, describe_error
 from odin.worker.leases import Claim, claim_next, release_lease, renew_lease
 from odin.worker.loop import Worker, make_worker_id
-from odin.worker.outcomes import Failure, Outcome, RunResult, classify_failure, describe_error
+from odin.worker.outcomes import Outcome, RunResult
 from odin.worker.reminders import ReminderTickResult, run_reminders
 from odin.worker.runner import run_claimed
 from odin.worker.steps import (

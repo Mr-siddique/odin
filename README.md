@@ -37,6 +37,12 @@ Odin's developer agent pushes its work to the branch `odin/issue-<n>` **in the s
 
 Pushing to a fork instead is future scope (ADR-0017).
 
+### Running workers
+
+- **Claude Code runs only when someone adds the trigger label** (decisions 22 and 23). Odin never re-runs it by itself: a failed or interrupted run, and an issue edit, end in a comment and `BLOCKED`; re-adding the label resumes from the branch `odin/issue-<n>`.
+- **Pushes are retried in place.** A finished run's branch is pushed right away by the worker that ran it, retried there for network or GitHub trouble (`ODIN_DEVELOPER_PUSH_ATTEMPTS`, `ODIN_DEVELOPER_PUSH_RETRY_SECONDS`); no shared volume is needed between workers. If the push still fails, the task is blocked with a comment.
+- **Drain workers between runs.** Stopping a worker mid-run ends that run for good (the task is blocked with an "interrupted" comment). A push in progress is finished before the worker stops.
+
 ## Development
 
 ```bash

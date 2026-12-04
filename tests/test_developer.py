@@ -12,7 +12,7 @@ import dataclasses
 import json
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -38,7 +38,6 @@ from odin.agents.claude_code import (
     system_prompt,
     user_prompt,
 )
-from odin.agents.errors import AgentError
 from odin.agents.usage import AgentUsage, usage_sink
 from odin.config import Settings
 from odin.db.models import Base, Clarification, Repository, Task, TaskEvent
@@ -55,12 +54,13 @@ from odin.domain.states import TaskState
 from odin.domain.trust import strip_html_comments
 from odin.github.client import IssueComment, IssueSnapshot
 from odin.orchestrator.develop import OUTCOME_CHECKPOINT, DeveloperDeps, PendingOutcome, new_run_id, run_development
-from odin.sandbox.clone import CloneSource
+from odin.sandbox.clone import CloneSource, HostGit
 from odin.sandbox.detect import Stack, StackProfile
 from odin.sandbox.errors import SandboxInfraError, SandboxSecurityError
 from odin.sandbox.gateway import GatewayLedger, GatewayUsage
+from odin.sandbox.process import SubprocessRunner
 from odin.sandbox.protocols import ExecResult, WorkspaceSpec
-from odin.sandbox.push import PushRejected, PushResult
+from odin.sandbox.push import HostBranchPublisher, PushError, PushRejected, PushResult
 from odin.services.checkpoints import Checkpoint
 from odin.services.tasks import TaskSuperseded, transition
 from odin.worker import Outcome, WorkerDeps, claim_next, default_steps, run_claimed
@@ -114,6 +114,13 @@ class Script:
     # Runs while "Claude Code" runs (e.g. an issue edit arriving mid-run).
     during_run: Callable[[], Any] | None = None
     block: asyncio.Event | None = None
+    # Raised by the Claude Code exec (the sandbox broke mid-run).
+    exec_error: Exception | None = None
+    # Raised by the bundle export (too large, the host's disk).
+    export_error: Exception | None = None
+    # Raised by the reads after Claude Code exited (review 22 L5: a transient sandbox failure).
+    tail_error: Exception | None = None
+    ledger_error: Exception | None = None
 
 
 class FakeWorkspace:
@@ -154,8 +161,12 @@ class FakeWorkspace:
                 await self.script.during_run()
             if self.script.block is not None:
                 await self.script.block.wait()
+            if self.script.exec_error is not None:
+                raise self.script.exec_error
             code, timed_out = self.script.exit_code, self.script.timed_out
         elif command == TAIL_COMMAND:
+            if self.script.tail_error is not None:
+                raise self.script.tail_error
             self.files[STREAM_TAIL_FILE] = self.script.stream
         elif LEFTOVERS_COMMIT_MESSAGE in command:
             code = self.script.leftovers_exit
@@ -170,6 +181,8 @@ class FakeWorkspace:
         self.files[path] = data
 
     async def export_bundle(self, dest: Path) -> bool:
+        if self.script.export_error is not None:
+            raise self.script.export_error
         if self.script.has_bundle:
             dest.write_bytes(b"bundle")
         return self.script.has_bundle
@@ -182,6 +195,8 @@ class FakeWorkspace:
 
     async def llm_ledger(self) -> GatewayLedger:
         self.ledger_reads += 1
+        if self.script.ledger_error is not None:
+            raise self.script.ledger_error
         return GatewayLedger(usage=await self.llm_usage(), budget_stop=self.script.budget_stop)
 
     async def llm_usage(self) -> list[GatewayUsage]:
@@ -219,13 +234,23 @@ class FakePublisher:
         self.pushed = pushed
         # The step's session (set by ``_develop``): is a transaction open during the push?
         self.session: AsyncSession | None = None
+        # "GitHub"'s branches (the rig shares the fake GitHub's): a push updates them.
+        self.branches: dict[str, str] = {}
 
     async def publish(
-        self, source: CloneSource, bundle: Path, *, issue_number: int, base_sha: str, start_sha: str, resumed: bool
+        self,
+        source: CloneSource,
+        bundle: Path,
+        *,
+        issue_number: int,
+        base_sha: str,
+        start_sha: str,
+        resumed: bool,
     ) -> PushResult:
         self.calls.append({"source": source, "bundle_exists": bundle.exists(), "issue_number": issue_number,
                            "base_sha": base_sha, "start_sha": start_sha, "resumed": resumed,
                            "in_transaction": self.session.in_transaction() if self.session else None})  # fmt: skip
+        self.branches[f"odin/issue-{issue_number}"] = TIP
         return PushResult(branch=f"odin/issue-{issue_number}", tip=TIP, pushed=self.pushed, commits=self.commits,
                           new_commits=self.commits)  # fmt: skip
 
@@ -252,7 +277,9 @@ def _rig(script: Script | None = None, *, installer: FakeInstaller | None = None
         sandbox=sandbox, installer=inst, publisher=pub,
         clone_source=lambda name, token: CloneSource(url=f"file:///repos/{name}.git", token=token),
     )  # fmt: skip
-    return Rig(script, sandbox, inst, pub, deps, FakeGitHub(body="The cart total is wrong."))
+    github = FakeGitHub(body="The cart total is wrong.")
+    pub.branches = github.branches
+    return Rig(script, sandbox, inst, pub, deps, github)
 
 
 # --- database -----------------------------------------------------------------------------------------
@@ -315,6 +342,7 @@ async def _develop(
 
     async with sm() as s:
         task = await _load(s, task_id)
+        await s.commit()  # like the runner: no transaction open during the step's slow work
         rig.publisher.session = s
         with usage_sink(sink):
             await run_development(s, task, rig.github, rig.deps, settings, spent_usd=spent, run_id="d1-test")
@@ -343,7 +371,7 @@ async def test_success_publishes_the_branch_and_moves_to_qa(
     (call,) = rig.publisher.calls
     assert call["base_sha"] == BASE and call["start_sha"] == BASE and call["resumed"] is False
     assert call["issue_number"] == 7
-    # Review 6b L4: the supersession check's read transaction ended before the push.
+    # Review 6b L4: no transaction is open during the push.
     assert call["in_transaction"] is False
     assert call["bundle_exists"] and call["source"].token.get_secret_value() == "ghs_fake-installation-token"
     (done,) = await _events(sm, task_id, "developer.completed")
@@ -461,27 +489,35 @@ async def test_turn_limit_pushes_the_work_so_far_and_blocks(
     assert f"limit of {settings.developer_max_turns} agent turns" in body and "(2 commits)" in body
 
 
-async def test_failed_run_raises_a_transient_agent_error_and_pushes_nothing(
+async def test_failed_run_without_commits_comments_and_blocks(
     sm: async_sessionmaker[AsyncSession], settings: Settings
 ) -> None:
-    rig = _rig(Script(stream=_lines(INIT, API_ERROR), exit_code=1))
+    """Decision 22: a failed Claude Code run is never retried by Odin: comment + BLOCKED."""
+    rig = _rig(Script(stream=_lines(INIT, API_ERROR), exit_code=1, has_bundle=False))
     task_id = await _seed(sm)
-    with pytest.raises(AgentError) as err:
-        await _develop(sm, task_id, rig, settings)
-    assert err.value.kind == "transient"
-    assert rig.publisher.calls == [] and rig.github.posted == []
-    assert rig.ws.destroyed == 1
-    assert (await _state(sm, task_id)).state is TaskState.IMPLEMENTING
+    await _develop(sm, task_id, rig, settings)
+    assert rig.publisher.calls == [] and rig.ws.destroyed == 1
+    task = await _state(sm, task_id)
+    assert task.state is TaskState.BLOCKED and task.branch_name is None
+    (body,) = rig.github.posted
+    assert "ended with an error" in body and "No changes were saved." in body and "`agent`" in body
+    assert "$0.20 of its $1.00" in body
+    (clar,) = await _clarifications(sm, task_id)
+    assert clar.kind == "developer_failed"
+    (ev,) = await _events(sm, task_id, "developer.failed")
+    assert ev.payload["failure"] == "agent_error" and ev.payload["end"] == "failed"
 
 
-async def test_issue_edited_mid_run_publishes_and_posts_nothing(
+async def test_issue_edited_mid_run_still_pushes_the_work_and_posts_nothing(
     sm: async_sessionmaker[AsyncSession], settings: Settings
 ) -> None:
+    """Decision 23: the run's work is kept (pushed); the stale comment and state change are not."""
     task_id = await _seed(sm)
     rig = _rig(Script(during_run=lambda: _bump_version(sm, task_id)))
     with pytest.raises(TaskSuperseded):
         await _develop(sm, task_id, rig, settings)
-    assert rig.publisher.calls == [] and rig.github.posted == []
+    assert len(rig.publisher.calls) == 1 and rig.github.posted == []
+    assert rig.github.branches == {"odin/issue-7": TIP}
     assert rig.ws.destroyed == 1
 
 
@@ -577,23 +613,48 @@ async def test_worker_hands_ready_tasks_to_the_developer_and_runs_it(
     assert rig.ws.spec.run_id.startswith("d") and rig.ws.spec.run_id != "d1-test"
 
 
-async def test_worker_spend_so_far_shrinks_the_next_runs_gateway_budget(
+async def _relabel(sm: async_sessionmaker[AsyncSession], task_id: int) -> None:
+    """A maintainer re-adds the label on a BLOCKED task (ADR-0010), and the context passes again."""
+    async with sm() as s:
+        task = await _load(s, task_id)
+        await transition(s, task, TaskState.VALIDATING_CONTEXT, "re-triggered")
+        await s.commit()
+    async with sm() as s:
+        task = await _load(s, task_id)
+        await transition(s, task, TaskState.READY_TO_START, "context sufficient")
+        await transition(s, task, TaskState.IMPLEMENTING, "developer starting")
+        await s.commit()
+
+
+async def test_a_failed_run_is_not_retried_and_a_relabel_resumes_with_the_budget_left(
     sm: async_sessionmaker[AsyncSession], settings: Settings
 ) -> None:
+    """Decision 22: Claude Code fails → the partial branch is pushed, one comment, BLOCKED, no
+    retry. Re-adding the label runs Claude Code again (resuming from the branch) with what is left
+    of the budget."""
     rig = _rig(Script(stream=_lines(INIT, API_ERROR), exit_code=1, usage=[_usage(1, 0.25)]))
     task_id = await _seed(sm)
     first = await _claim_and_run(sm, settings, rig)
-    assert first.outcome is Outcome.RETRY  # Claude Code failed: transient, retried with backoff
+    assert first.outcome is Outcome.SUCCEEDED  # a decided outcome of the step, not a failure
+    task = await _state(sm, task_id)
+    assert task.state is TaskState.BLOCKED and task.attempts == 0 and task.not_before is None
+    assert task.branch_name == "odin/issue-7" and task.head_sha == TIP  # the partial work was pushed
+    (body,) = rig.github.posted
+    assert "ended with an error" in body and "(2 commits) is on the branch `odin/issue-7`" in body
+    assert len(rig.publisher.calls) == 1 and rig.publisher.calls[0]["bundle_exists"]
+    # Nothing claims the BLOCKED task again by itself.
+    async with sm() as s:
+        assert await claim_next(s, worker_id="w1", states=set(default_steps()), now=datetime.now(UTC),
+                                lease_seconds=300) is None  # fmt: skip
 
-    async with sm() as s:  # make the retry claimable now
-        task = await _load(s, task_id)
-        task.not_before = None
-        await s.commit()
-    rig.script.stream, rig.script.exit_code = _lines(INIT, SUCCESS), 0
+    await _relabel(sm, task_id)
+    rig.script.stream, rig.script.exit_code, rig.script.resumed = _lines(INIT, SUCCESS), 0, True
     second = await _claim_and_run(sm, settings, rig)
     assert second.outcome is Outcome.SUCCEEDED
+    assert (await _state(sm, task_id)).state is TaskState.QA_IN_PROGRESS
     assert [ws.spec.llm_budget_usd for ws in rig.sandbox.workspaces] == [pytest.approx(1.0), pytest.approx(0.75)]
     assert rig.sandbox.workspaces[0].spec.run_id != rig.sandbox.workspaces[1].spec.run_id
+    assert rig.publisher.calls[1]["resumed"] is True and rig.publisher.calls[1]["start_sha"] == EARLIER
 
 
 async def test_worker_fails_the_task_on_a_security_error(
@@ -713,12 +774,13 @@ async def test_a_budget_refusal_only_in_the_gateways_log_is_not_a_budget_stop(
     sm: async_sessionmaker[AsyncSession], settings: Settings
 ) -> None:
     """Review 6b L6: the log tail is diagnostics (the sandbox can flood it, and without a durable
-    record the gateway never refused for budget): a failed run stays a failure (retried)."""
+    record the gateway never refused for budget): a failed run stays a failure, not a budget stop."""
     rig = _rig(Script(stream=_lines(INIT, API_ERROR), exit_code=1, gateway_events=[REFUSED]))
     task_id = await _seed(sm)
-    with pytest.raises(AgentError):
-        await _develop(sm, task_id, rig, settings)
-    assert rig.github.posted == [] and rig.publisher.calls == []
+    await _develop(sm, task_id, rig, settings)
+    assert await _events(sm, task_id, "developer.stopped") == []
+    (ev,) = await _events(sm, task_id, "developer.failed")
+    assert ev.payload["end"] == "failed" and ev.payload["failure"] == "agent_error"
 
 
 # --- comment templates ----------------------------------------------------------------------------------
@@ -763,7 +825,15 @@ class RejectingPublisher(FakePublisher):
         self.kind = kind
 
     async def publish(
-        self, source: CloneSource, bundle: Path, *, issue_number: int, base_sha: str, start_sha: str, resumed: bool
+        self,
+        source: CloneSource,
+        bundle: Path,
+        *,
+        issue_number: int,
+        base_sha: str,
+        start_sha: str,
+        resumed: bool,
+        digest: tuple[str, int] | None = None,
     ) -> PushResult:
         self.calls.append({"issue_number": issue_number})
         raise PushRejected(self.kind, "GH013: Repository rule violations found for refs/heads/odin/issue-7.")
@@ -861,7 +931,9 @@ async def test_a_failed_comment_after_the_run_is_retried_without_running_claude_
     kind = "developer.no_changes" if end == "no_changes" else "developer.stopped"
     (done,) = await _events(sm, task_id, kind)
     assert done.payload["resumed_from_checkpoint"] is True and done.payload["run_id"].startswith("d")
-    assert len(await _events(sm, task_id, "step.checkpoint")) == 1
+    # "agent started", then the outcome (after the push, if there was work).
+    names = [e.payload["name"] for e in await _events(sm, task_id, "step.checkpoint")]
+    assert names == ["developer.agent_started", "developer.outcome"]
 
 
 async def test_a_checkpoint_is_ignored_once_the_task_changed_state(
@@ -886,15 +958,23 @@ async def test_a_checkpoint_is_ignored_once_the_task_changed_state(
     assert (await _state(sm, task_id)).state is TaskState.QA_IN_PROGRESS
 
 
-def test_malformed_checkpoints_are_ignored() -> None:
+@pytest.mark.parametrize("kind", ["malformed", "unknown"])
+async def test_malformed_checkpoints_mean_an_interrupted_run(
+    kind: str, sm: async_sessionmaker[AsyncSession], settings: Settings
+) -> None:
+    """A malformed outcome checkpoint does not parse, and (QA-22 F2) the step then takes the
+    interrupted path: any checkpoint in the developer's scope means Claude Code already started."""
     good = {"end": "timeout", "pushed": None, "push_rejected": None, "spent_usd": 0.1, "budget_usd": 1.0,
             "payload": {}}  # fmt: skip
     pushed = {"branch": "b", "tip": TIP, "pushed": True, "commits": 2, "new_commits": 1}
     assert PendingOutcome.from_checkpoint(Checkpoint(OUTCOME_CHECKPOINT, {**good, "pushed": pushed})) is not None
     assert PendingOutcome.from_checkpoint(Checkpoint(OUTCOME_CHECKPOINT, {**good, "push_rejected": "secret"}))
     assert PendingOutcome.from_checkpoint(Checkpoint(OUTCOME_CHECKPOINT, good)) is not None
+    failed = PendingOutcome.from_checkpoint(Checkpoint(OUTCOME_CHECKPOINT, {**good, "end": "failed"}))
+    assert failed is not None and failed.failure == "agent_error"
     for bad in (
-        {**good, "end": "failed"},
+        {**good, "failure": "nope"},
+        {**good, "push_failed": "nope"},
         {**good, "end": "nope"},
         {**good, "pushed": {"branch": "b"}},
         {**good, "pushed": {**pushed, "tip": 1}},
@@ -905,6 +985,16 @@ def test_malformed_checkpoints_are_ignored() -> None:
     ):
         assert PendingOutcome.from_checkpoint(Checkpoint(OUTCOME_CHECKPOINT, bad)) is None, bad
     assert PendingOutcome.from_checkpoint(Checkpoint("other", good)) is None
+    checkpoint = Checkpoint(OUTCOME_CHECKPOINT, {**good, "end": "nope"}) if kind == "malformed" else Checkpoint("x", {})
+    rig = _rig()
+    task_id = await _seed(sm)
+    async with sm() as s:
+        task = await _load(s, task_id)
+        await run_development(s, task, rig.github, rig.deps, settings, spent_usd=0.0, run_id="d1-test",
+                              checkpoint=checkpoint)  # fmt: skip
+        await s.commit()
+    assert _claude_runs(rig) == 0 and rig.sandbox.workspaces == []
+    assert (await _state(sm, task_id)).state is TaskState.BLOCKED and "interrupted" in rig.github.posted[0]
 
 
 def test_hidden_html_comments_never_reach_the_developer_or_the_validator(settings: Settings) -> None:
@@ -948,3 +1038,445 @@ def test_agent_controlled_stream_fields_are_single_line_and_capped() -> None:
     for value in summary.as_payload().values():
         if isinstance(value, str):
             assert value.isprintable(), value
+
+
+# --- decision 22: Odin never re-runs Claude Code by itself -------------------------------------------------
+
+
+def _claude_runs(rig: Rig) -> int:
+    return sum(1 for ws in rig.sandbox.workspaces for c, _ in ws.commands if c.startswith("env "))
+
+
+class FlakyPublisher(FakePublisher):
+    """The first ``failures`` pushes fail like a dropped connection (transient)."""
+
+    def __init__(self, failures: int) -> None:
+        super().__init__()
+        self.failures = failures
+        self.paths: list[Path] = []
+
+    async def publish(
+        self,
+        source: CloneSource,
+        bundle: Path,
+        *,
+        issue_number: int,
+        base_sha: str,
+        start_sha: str,
+        resumed: bool,
+    ) -> PushResult:
+        self.paths.append(bundle)
+        if self.failures:
+            self.failures -= 1
+            self.calls.append({"bundle_exists": bundle.exists(), "failed": True})
+            raise PushError("git push failed (exit 128: Could not resolve host: github.com)")
+        return await super().publish(source, bundle, issue_number=issue_number, base_sha=base_sha,
+                                     start_sha=start_sha, resumed=resumed)  # fmt: skip
+
+
+def _with_publisher(rig: Rig, pub: FakePublisher) -> Rig:
+    pub.branches = rig.github.branches
+    return dataclasses.replace(rig, publisher=pub, deps=dataclasses.replace(rig.deps, publisher=pub))
+
+
+def _quick_retries(settings: Settings, attempts: int = 3) -> Settings:
+    return settings.model_copy(update={"developer_push_attempts": attempts, "developer_push_retry_seconds": 0})
+
+
+async def test_a_transient_push_failure_is_retried_in_the_step_without_running_claude_again(
+    sm: async_sessionmaker[AsyncSession], settings: Settings
+) -> None:
+    pub = FlakyPublisher(failures=1)
+    rig = _with_publisher(_rig(), pub)
+    task_id = await _seed(sm)
+
+    assert (await _claim_and_run(sm, _quick_retries(settings), rig)).outcome is Outcome.SUCCEEDED
+    assert _claude_runs(rig) == 1 and len(rig.sandbox.workspaces) == 1  # Claude Code ran once
+    assert len(pub.calls) == 2 and pub.paths[0] == pub.paths[1] and pub.calls[1]["bundle_exists"]
+    assert not pub.paths[0].exists()  # the step's private temp directory is gone
+    task = await _state(sm, task_id)
+    assert task.state is TaskState.QA_IN_PROGRESS and task.head_sha == TIP and task.attempts == 0
+
+
+async def test_a_push_failing_until_the_attempts_run_out_comments_and_blocks_without_a_rerun(
+    sm: async_sessionmaker[AsyncSession], settings: Settings
+) -> None:
+    pub = FlakyPublisher(failures=99)
+    rig = _with_publisher(_rig(), pub)
+    task_id = await _seed(sm)
+
+    result = await _claim_and_run(sm, _quick_retries(settings, attempts=3), rig)
+    assert result.outcome is Outcome.SUCCEEDED  # decided by the step: BLOCKED, not FAILED
+    assert _claude_runs(rig) == 1 and len(pub.calls) == 3
+    task = await _state(sm, task_id)
+    assert task.state is TaskState.BLOCKED and task.branch_name is None
+    (body,) = rig.github.posted
+    assert "could not be pushed to GitHub" in body and "No changes were saved." in body and "`agent`" in body
+    (ev,) = await _events(sm, task_id, "developer.failed")
+    assert ev.payload["failure"] == "push_error" and "Could not resolve host" in ev.payload["push_error"]
+
+
+def test_push_retry_settings_are_validated_and_documented() -> None:
+    from pydantic import ValidationError
+
+    env = (Path(__file__).resolve().parents[1] / ".env.example").read_text()
+    assert "ODIN_DEVELOPER_PUSH_ATTEMPTS=" in env and "ODIN_DEVELOPER_PUSH_RETRY_SECONDS=" in env
+    assert "BUNDLE_DIR" not in env
+    for bad in ({"developer_push_attempts": 0}, {"developer_push_retry_seconds": -1}):
+        with pytest.raises(ValidationError):
+            Settings(_env_file=None, api_token=SecretStr("x"), **bad)  # type: ignore[call-arg]
+
+
+async def test_a_sandbox_failure_after_claude_started_pushes_the_partial_work_and_blocks(
+    sm: async_sessionmaker[AsyncSession], settings: Settings
+) -> None:
+    """Any failure after Claude Code started (here the container broke mid-run) is not retried:
+    what was committed is exported and pushed, one comment, BLOCKED."""
+    rig = _rig(Script(exec_error=SandboxInfraError("container vanished")))
+    task_id = await _seed(sm)
+    result = await _claim_and_run(sm, settings, rig)
+    assert result.outcome is Outcome.SUCCEEDED
+    task = await _state(sm, task_id)
+    assert task.state is TaskState.BLOCKED and task.head_sha == TIP and task.attempts == 0
+    assert len(rig.publisher.calls) == 1 and rig.ws.destroyed == 1
+    (body,) = rig.github.posted
+    assert "ended with an error" in body and "(2 commits)" in body
+    (ev,) = await _events(sm, task_id, "developer.failed")
+    assert "container vanished" in ev.payload["error"] and ev.payload["pushed"] is True
+    assert sorted(e.payload["seq"] for e in await _events(sm, task_id, "agent.usage")) == [1, 2]
+
+
+@pytest.mark.parametrize("broken", ["tail", "ledger"])
+async def test_a_read_failing_after_a_clean_exit_still_completes_the_run(
+    broken: str, sm: async_sessionmaker[AsyncSession], settings: Settings
+) -> None:
+    """Review 22 L5: Claude Code exited 0; a transient sandbox failure while reading its result or
+    the gateway's ledger afterwards does not turn the run into "an error": the commits are pushed
+    and go to QA."""
+    error = SandboxInfraError("docker exec: connection reset")
+    script = Script(tail_error=error) if broken == "tail" else Script(ledger_error=error)
+    rig = _rig(script)
+    task_id = await _seed(sm)
+    assert (await _claim_and_run(sm, settings, rig)).outcome is Outcome.SUCCEEDED
+    task = await _state(sm, task_id)
+    assert task.state is TaskState.QA_IN_PROGRESS and task.head_sha == TIP and rig.github.posted == []
+    (done,) = await _events(sm, task_id, "developer.completed")
+    assert done.payload["end"] == "completed" and done.payload["exit_code"] == 0
+    # The spend is still recorded (after destroy, if the ledger could not be read before).
+    assert sorted(e.payload["seq"] for e in await _events(sm, task_id, "agent.usage")) == [1, 2]
+
+
+async def test_a_worker_stopped_mid_run_blocks_on_the_next_claim_without_running_claude(
+    sm: async_sessionmaker[AsyncSession], settings: Settings
+) -> None:
+    """Decision 22: the "agent started" marker is durable before Claude Code starts; the next
+    claim after a shutdown (or crash) mid-run comments and BLOCKS instead of running it again."""
+    rig = _rig(Script(block=asyncio.Event()))
+    task_id = await _seed(sm)
+    run = asyncio.create_task(_claim_and_run(sm, settings, rig))
+    for _ in range(200):
+        if rig.sandbox.workspaces and rig.ws.started.is_set():
+            break
+        await asyncio.sleep(0.01)
+    run.cancel()  # the worker shuts down (the lease is released, the sandbox destroyed)
+    with pytest.raises(asyncio.CancelledError):
+        await run
+    assert rig.ws.destroyed == 1
+    names = [e.payload["name"] for e in await _events(sm, task_id, "step.checkpoint")]
+    assert names == ["developer.agent_started"]
+
+    rig.script.block = None
+    result = await _claim_and_run(sm, settings, rig)
+    assert result.outcome is Outcome.SUCCEEDED
+    assert len(rig.sandbox.workspaces) == 1 and _claude_runs(rig) == 1
+    task = await _state(sm, task_id)
+    assert task.state is TaskState.BLOCKED and rig.publisher.calls == []
+    (body,) = rig.github.posted
+    assert "interrupted" in body and "No changes were saved." not in body  # QA-22 F3: it may hold work
+    assert "Any work that reached GitHub is on the branch `odin/issue-7`." in body
+    (ev,) = await _events(sm, task_id, "developer.failed")
+    assert ev.payload["failure"] == "interrupted" and ev.payload["run_id"] == rig.ws.spec.run_id
+
+
+async def test_a_lost_lease_mid_run_blocks_on_the_next_claim_and_the_old_run_posts_nothing(
+    sm: async_sessionmaker[AsyncSession], settings: Settings
+) -> None:
+    """A worker that lost its lease mid-run (it looked dead): another worker claims the task,
+    sees the marker and BLOCKS; the old run, when it ends, still pushes its work (decision 23:
+    work is kept; the publisher's lease protects newer pushes) but posts nothing and writes no
+    checkpoint (claim-checked)."""
+    gate = asyncio.Event()
+    rig = _rig(Script(block=gate))
+    task_id = await _seed(sm)
+    old = asyncio.create_task(_claim_and_run(sm, settings, rig))
+    for _ in range(200):
+        if rig.sandbox.workspaces and rig.ws.started.is_set():
+            break
+        await asyncio.sleep(0.01)
+
+    later = datetime.now(UTC) + timedelta(hours=1)  # the first lease has expired
+    async with sm() as s:
+        claim = await claim_next(s, worker_id="w2", states=set(default_steps()), now=later, lease_seconds=300)
+    assert claim is not None
+    second = await run_claimed(sm, claim, default_steps(), _worker_deps(settings, rig), later)
+    assert second.outcome is Outcome.SUCCEEDED
+    assert (await _state(sm, task_id)).state is TaskState.BLOCKED
+    assert _claude_runs(rig) == 1 and len(rig.github.posted) == 1 and "interrupted" in rig.github.posted[0]
+
+    gate.set()
+    first = await old
+    assert first.outcome in (Outcome.SUPERSEDED, Outcome.LEASE_LOST)
+    assert len(rig.publisher.calls) == 1 and len(rig.github.posted) == 1
+    assert (await _state(sm, task_id)).state is TaskState.BLOCKED
+    names = [e.payload["name"] for e in await _events(sm, task_id, "step.checkpoint")]
+    assert names == ["developer.agent_started"]  # the old run's outcome was refused
+
+
+class FlakyInstaller(FakeInstaller):
+    def __init__(self, failures: int) -> None:
+        super().__init__()
+        self.failures = failures
+
+    async def install(self, ws: Any) -> str:
+        if self.failures:
+            self.failures -= 1
+            raise SandboxInfraError("download failed: connection reset")
+        return BINARY
+
+
+async def test_an_infrastructure_failure_before_claude_starts_is_still_retried(
+    sm: async_sessionmaker[AsyncSession], settings: Settings
+) -> None:
+    rig = _rig(installer=FlakyInstaller(failures=1))
+    task_id = await _seed(sm)
+    assert (await _claim_and_run(sm, settings, rig)).outcome is Outcome.RETRY
+    assert await _events(sm, task_id, "step.checkpoint") == []  # Claude Code never started
+    await _retry_now(sm, task_id)
+    assert (await _claim_and_run(sm, settings, rig)).outcome is Outcome.SUCCEEDED
+    assert len(rig.sandbox.workspaces) == 2 and _claude_runs(rig) == 1
+    assert (await _state(sm, task_id)).state is TaskState.QA_IN_PROGRESS and rig.github.posted == []
+
+
+async def test_claude_is_not_started_when_the_marker_cannot_be_saved(
+    sm: async_sessionmaker[AsyncSession], settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import odin.services.checkpoints as checkpoints
+    from odin.services.checkpoints import CheckpointNotSaved, checkpoint_sink
+
+    async def broken(name: str, data: Any) -> None:
+        raise RuntimeError("database is gone")
+
+    monkeypatch.setattr(checkpoints, "_RETRY_DELAY_SECONDS", 0.0)
+    rig = _rig()
+    task_id = await _seed(sm)
+    with checkpoint_sink(broken), pytest.raises(CheckpointNotSaved):
+        await _develop(sm, task_id, rig, settings)
+    assert _claude_runs(rig) == 0 and rig.ws.destroyed == 1
+
+
+async def test_a_security_error_during_the_push_fails_the_task(
+    sm: async_sessionmaker[AsyncSession], settings: Settings
+) -> None:
+    class UnsafePublisher(FakePublisher):
+        async def publish(self, source: CloneSource, bundle: Path, **kw: Any) -> PushResult:
+            raise SandboxSecurityError("credential found in the publish clone's config")
+
+    rig = _with_publisher(_rig(), UnsafePublisher())
+    task_id = await _seed(sm)
+    assert (await _claim_and_run(sm, settings, rig)).outcome is Outcome.FAILED  # security: FAILED as before
+    assert (await _state(sm, task_id)).state is TaskState.FAILED
+
+
+async def test_a_stale_scopes_checkpoint_written_after_the_marker_never_hides_it(
+    sm: async_sessionmaker[AsyncSession], settings: Settings
+) -> None:
+    """Review 22 M1: ``load_checkpoint`` picks the latest checkpoint of the current state *and*
+    scope, so an outcome of an older IMPLEMENTING scope written after this scope's marker (by a
+    stale worker; the claim-checked sink refuses that now, but old rows may exist) does not make
+    the step start Claude Code again."""
+    from odin.db.models import TaskTransition
+    from odin.services.checkpoints import CHECKPOINT_KIND, checkpoint_payload, checkpoint_scope
+
+    rig = _rig()
+    task_id = await _seed(sm)
+    async with sm() as s:
+        s.add(TaskTransition(task_id=task_id, from_state=TaskState.READY_TO_START, to_state=TaskState.IMPLEMENTING,
+                             reason="x"))  # fmt: skip
+        await s.commit()
+        scope = await checkpoint_scope(s, task_id)
+        s.add(TaskEvent(task_id=task_id, kind=CHECKPOINT_KIND, payload=checkpoint_payload(
+            "developer.agent_started", {"run_id": "d1-aaaa"}, state=TaskState.IMPLEMENTING, scope=scope)))  # fmt: skip
+        await s.commit()
+        s.add(TaskEvent(task_id=task_id, kind=CHECKPOINT_KIND, payload=checkpoint_payload(
+            "developer.outcome", {"end": "completed"}, state=TaskState.IMPLEMENTING, scope=scope - 1)))  # fmt: skip
+        await s.commit()
+    assert (await _claim_and_run(sm, settings, rig)).outcome is Outcome.SUCCEEDED
+    assert _claude_runs(rig) == 0
+    assert (await _state(sm, task_id)).state is TaskState.BLOCKED and "interrupted" in rig.github.posted[0]
+
+
+async def test_a_checkpoint_write_is_refused_once_the_claim_is_no_longer_held(
+    sm: async_sessionmaker[AsyncSession],
+) -> None:
+    """Review 22 M1: every checkpoint write (not only the marker) is claim-checked."""
+    from odin.services.checkpoints import CheckpointRefused, checkpoint_scope
+    from odin.worker.runner import _checkpoint_recorder
+
+    task_id = await _seed(sm)
+    now = datetime.now(UTC)
+    async with sm() as s:
+        claim = await claim_next(s, worker_id="w1", states={TaskState.IMPLEMENTING}, now=now, lease_seconds=300)
+        assert claim is not None
+        scope = await checkpoint_scope(s, task_id)
+    record = _checkpoint_recorder(sm, claim, scope, lambda: now)
+    await record("developer.outcome", {"end": "completed"})
+    await _bump_version(sm, task_id)  # an issue edit
+    with pytest.raises(CheckpointRefused):
+        await record("developer.outcome", {"end": "completed"})
+    assert len(await _events(sm, task_id, "step.checkpoint")) == 1
+
+
+# Real local git: the real publisher pushes the run's real bundle on the step's second try.
+
+
+def _git(cwd: Path, *args: str) -> str:
+    import os
+    import subprocess
+
+    env = {"PATH": os.environ["PATH"], "HOME": str(cwd), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+           "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@x",
+           "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@x"}  # fmt: skip
+    return subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, text=True, check=True).stdout.strip()  # noqa: S603, S607
+
+
+class FlakyRealPublisher(HostBranchPublisher):
+    def __init__(self, staging: Path) -> None:
+        super().__init__(HostGit(SubprocessRunner()), tmp_dir=staging)
+        self.attempts = 0
+
+    async def publish(self, source: CloneSource, bundle: Path, **kw: Any) -> PushResult:
+        self.attempts += 1
+        if self.attempts == 1:
+            raise PushError("git push failed (timed out)")
+        return await super().publish(source, bundle, **kw)
+
+
+async def test_a_push_retry_publishes_the_real_bundle_with_the_publishers_checks(
+    sm: async_sessionmaker[AsyncSession], settings: Settings, tmp_path: Path
+) -> None:
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    _git(seed, "init", "-q", "-b", "main")
+    (seed / "app.py").write_text("print('hi')\n")
+    _git(seed, "add", "-A")
+    _git(seed, "commit", "-q", "-m", "init")
+    origin = tmp_path / "origin.git"
+    _git(tmp_path, "clone", "-q", "--bare", str(seed), str(origin))
+    base = _git(origin, "rev-parse", "main")
+    work = tmp_path / "work"  # what the sandbox's clone holds after the run
+    _git(tmp_path, "clone", "-q", str(origin), str(work))
+    _git(work, "checkout", "-q", "-b", "odin/issue-7")
+    (work / "fix.py").write_text("fixed = True\n")
+    _git(work, "add", "-A")
+    _git(work, "commit", "-q", "-m", "fix")
+    tip = _git(work, "rev-parse", "HEAD")
+
+    class GitWorkspace(FakeWorkspace):
+        base_sha = base
+
+        @property
+        def head_sha(self) -> str:
+            return base
+
+        async def export_bundle(self, dest: Path) -> bool:
+            _git(work, "bundle", "create", "-q", str(dest), f"{base}..odin/issue-7")
+            return True
+
+    class GitSandbox(FakeSandbox):
+        async def create(self, spec: WorkspaceSpec) -> FakeWorkspace:
+            ws = GitWorkspace(spec, self.script)
+            self.workspaces.append(ws)
+            return ws
+
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    rig = _rig()
+    pub = FlakyRealPublisher(staging)
+    sandbox = GitSandbox(rig.script)
+    deps = dataclasses.replace(
+        rig.deps, sandbox=sandbox, publisher=pub, tmp_dir=staging,
+        clone_source=lambda _n, token: CloneSource(url=origin.as_uri(), token=token),
+    )  # fmt: skip
+    rig = dataclasses.replace(rig, sandbox=sandbox, deps=deps)
+    task_id = await _seed(sm)
+
+    assert (await _claim_and_run(sm, _quick_retries(settings), rig)).outcome is Outcome.SUCCEEDED
+    assert _claude_runs(rig) == 1 and pub.attempts == 2
+    assert _git(origin, "rev-parse", "refs/heads/odin/issue-7") == tip
+    task = await _state(sm, task_id)
+    assert task.state is TaskState.QA_IN_PROGRESS and task.head_sha == tip
+    assert list(staging.iterdir()) == []  # the run's and the publisher's temp directories are gone
+
+
+# --- QA-22 follow-ups ----------------------------------------------------------------------------------
+
+
+async def test_an_export_failure_has_its_own_reason(sm: async_sessionmaker[AsyncSession], settings: Settings) -> None:
+    from odin.sandbox.errors import SandboxError
+
+    rig = _rig(Script(export_error=SandboxError("bundle larger than 209715200 bytes", transient=False)))
+    task_id = await _seed(sm)
+    assert (await _claim_and_run(sm, settings, rig)).outcome is Outcome.SUCCEEDED
+    assert (await _state(sm, task_id)).state is TaskState.BLOCKED and rig.publisher.calls == []
+    (body,) = rig.github.posted
+    assert "could not be saved from the sandbox" in body and "ended with an error" not in body
+    (ev,) = await _events(sm, task_id, "developer.failed")
+    assert ev.payload["failure"] == "export_error" and "larger than" in ev.payload["export_error"]
+
+
+async def test_the_gateways_budget_stop_wins_over_a_later_sandbox_failure(
+    sm: async_sessionmaker[AsyncSession], settings: Settings
+) -> None:
+    rig = _rig(Script(exec_error=SandboxInfraError("container vanished"), budget_stop=BUDGET_STOP))
+    task_id = await _seed(sm)
+    assert (await _claim_and_run(sm, settings, rig)).outcome is Outcome.SUCCEEDED
+    assert (await _state(sm, task_id)).state is TaskState.BLOCKED
+    (body,) = rig.github.posted
+    assert "its budget is used up" in body and "ended with an error" not in body
+    (ev,) = await _events(sm, task_id, "developer.stopped")
+    assert ev.payload["end"] == "budget" and "container vanished" in ev.payload["error"]
+
+
+class TokenFailingGitHub(FakeGitHub):
+    """The clone's token works; the push's fresh token fails with ``error``."""
+
+    def __init__(self, error: Exception) -> None:
+        super().__init__(body="The cart total is wrong.")
+        self.error = error
+        self.tokens = 0
+
+    async def git_token(self) -> SecretStr:
+        self.tokens += 1
+        if self.tokens > 1:
+            raise self.error
+        return await super().git_token()
+
+
+@pytest.mark.parametrize("status", [403, 401])
+async def test_a_github_error_fetching_the_push_token_comments_and_blocks_without_a_rerun(
+    status: int, sm: async_sessionmaker[AsyncSession], settings: Settings
+) -> None:
+    """Not transient (403: installation suspended; 401: App-wide, which also fails the comment in
+    production and pauses the worker there): no further try, ``push_error`` + BLOCKED."""
+    from odin.github.app_auth import GitHubAppAuthError
+
+    gh = TokenFailingGitHub(GitHubAppAuthError("installation suspended", status_code=status))
+    rig = dataclasses.replace(_rig(), github=gh)
+    task_id = await _seed(sm)
+    assert (await _claim_and_run(sm, settings, rig)).outcome is Outcome.SUCCEEDED
+    assert (await _state(sm, task_id)).state is TaskState.BLOCKED and rig.publisher.calls == []
+    (body,) = gh.posted
+    assert "could not be pushed to GitHub" in body
+    (ev,) = await _events(sm, task_id, "developer.failed")
+    assert ev.payload["failure"] == "push_error" and "installation suspended" in ev.payload["push_error"]
+    assert _claude_runs(rig) == 1 and gh.tokens == 2

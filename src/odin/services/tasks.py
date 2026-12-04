@@ -1,6 +1,6 @@
 """The only sanctioned way to change task state or write audit history."""
 
-from typing import Any
+from typing import Any, Literal
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -63,6 +63,31 @@ async def find_latest_task(session: AsyncSession, repository_id: int, issue_numb
         .limit(1)
     )
     return (await session.execute(stmt)).scalar_one_or_none()
+
+
+# Decision 23: what started the task's current validation. A trigger (the label, ``/odin``, or either
+# unblocking a BLOCKED task) may lead to Claude Code; an issue edit never does. Comment replies do
+# not change it. Derived from intake's own events, written in the same transaction as the state
+# change they caused, so it needs no column of its own.
+TRIGGER_EVENTS: dict[str, Literal["label", "edit"]] = {
+    "intake.labeled": "label",
+    "intake.command": "label",
+    "intake.unblocked": "label",
+    "intake.edited": "edit",
+}
+
+
+async def current_trigger(session: AsyncSession, task_id: int) -> Literal["label", "edit"]:
+    """``edit`` if the task's latest trigger event is an issue edit, else ``label`` (also when
+    there is none: a task created outside intake)."""
+    stmt = (
+        select(TaskEvent.kind)
+        .where(TaskEvent.task_id == task_id, TaskEvent.kind.in_(TRIGGER_EVENTS))
+        .order_by(TaskEvent.id.desc())
+        .limit(1)
+    )
+    kind = (await session.execute(stmt)).scalar_one_or_none()
+    return TRIGGER_EVENTS.get(kind, "label") if kind is not None else "label"
 
 
 class TaskSuperseded(Exception):

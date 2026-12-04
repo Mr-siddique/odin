@@ -31,6 +31,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from odin.db.models import Repository, TaskEvent
 from odin.domain.backoff import retry_delay_seconds
+from odin.failures import classify_failure, describe_error
 from odin.github.app_auth import GitHubAppAuthError
 from odin.github.client import GitHubGateway
 from odin.orchestrator.reminders import (
@@ -45,7 +46,6 @@ from odin.orchestrator.reminders import (
     stop_reminders,
 )
 from odin.worker.leases import as_utc
-from odin.worker.outcomes import classify_failure, describe_error
 from odin.worker.steps import WorkerConfigError, WorkerDeps
 
 log = structlog.get_logger()

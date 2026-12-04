@@ -50,7 +50,7 @@ The call can take minutes, and a trusted reply or edit (intake bumps `Task.versi
 - Any other stop reason, no/multiple text blocks, invalid JSON or schema mismatch → transient (a new sample usually fixes it; `worker_max_attempts` bounds cost, then FAILED).
 
 ### Error classification
-Agents translate SDK errors into the provider-neutral `agents/errors.AgentError(kind, retry_after)`; `worker/outcomes.classify_failure` maps `kind` straight to the outcome, so the worker never imports a provider SDK (ADR-0004).
+Agents translate SDK errors into the provider-neutral `agents/errors.AgentError(kind, retry_after)`; `odin.failures.classify_failure` maps `kind` straight to the outcome, so the worker never imports a provider SDK (ADR-0004).
 
 | Anthropic error | kind | Worker outcome |
 |---|---|---|
