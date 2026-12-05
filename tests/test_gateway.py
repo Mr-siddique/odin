@@ -86,7 +86,7 @@ def test_usage_from_api_ignores_garbage() -> None:
 def test_price_lookup_exact_dated_and_unknown() -> None:
     assert price_for(SONNET, PRICES) is PRICES[SONNET]
     assert price_for(SONNET + "-20261201", PRICES) is PRICES[SONNET]
-    for model in ("claude-sonnet-5", "claude-haiku-5-5", "claude-sonnet-5-55", ""):
+    for model in ("claude-sonnet-5", "claude-haiku-4-5", "claude-sonnet-5-55", ""):
         with pytest.raises(UnknownModelPrice):
             price_for(model, PRICES)
 
@@ -657,7 +657,8 @@ async def test_stream_cut_before_its_usage_is_billed_conservatively(rig: Rig, ca
 
 
 def _gw_config(**kw: Any) -> GatewayConfig:
-    return replace(GatewayConfig.from_settings(Settings(_env_file=None)), **kw)  # type: ignore[call-arg]
+    settings = Settings(_env_file=None, developer_model="claude-sonnet-5-5", qa_model="claude-sonnet-5-5")  # type: ignore[call-arg]
+    return replace(GatewayConfig.from_settings(settings), **kw)
 
 
 def test_gateway_tar_layout_and_permissions() -> None:
@@ -722,7 +723,12 @@ def test_parse_usage_lines_is_defensive() -> None:
 
 
 def test_settings_secret_is_not_in_the_runtime_config() -> None:
-    s = Settings(_env_file=None, anthropic_api_key=SecretStr(KEY))  # type: ignore[call-arg]
+    s = Settings(
+        _env_file=None,
+        anthropic_api_key=SecretStr(KEY),
+        developer_model="claude-sonnet-5-5",
+        qa_model="claude-sonnet-5-5",
+    )  # type: ignore[call-arg]
     runtime = GatewayConfig.from_settings(s).runtime_config(budget_usd=1, proxy="p:1", run_id="v3")
     assert KEY not in json.dumps(runtime)
 
@@ -806,7 +812,9 @@ async def test_create_with_gateway_wires_sandbox_to_it_without_the_key(origin: P
     with tarfile.open(fileobj=io.BytesIO(key_carriers[0].stdin)) as tar:  # type: ignore[arg-type]
         runtime = json.loads(tar.extractfile("run/odin-gateway/config.json").read())  # type: ignore[union-attr]
     assert runtime["budget_usd"] == 0.75 and runtime["proxy"].startswith("odin-sandbox-proxy-")
-    assert runtime["proxy"].endswith(":3128") and runtime["allowed_models"] == ["claude-sonnet-5-5"]
+    assert runtime["proxy"].endswith(":3128") and runtime["allowed_models"] == [
+        "claude-haiku-5-5"
+    ]  # decision 27 default
     # The sandbox: base URL and a dummy key; the gateway bypasses the proxy.
     (sb_create,) = [c for c in runner.docker("create") if "odin-task-42-v3" in c.argv]
     envs = dict(e.split("=", 1) for e in _flag_values(sb_create.argv, "--env"))

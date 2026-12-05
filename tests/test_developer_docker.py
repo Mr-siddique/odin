@@ -162,7 +162,8 @@ def _settings(tmp_path: Path, **kw: Any) -> Settings:
         sandbox_proxy_blocked_cidrs=["203.0.113.0/24"],
         developer_timeout_seconds=600,
         developer_max_turns=10,
-        **kw,
+        # Pinned: these tests were written for the pre-chunk-7 defaults (Sonnet, $1).
+        **({"default_model": "claude-sonnet-5-5", "task_budget_usd": 1.0} | kw),
     )
 
 
@@ -438,15 +439,18 @@ async def test_resumed_branch_is_published_after_the_default_branch_moved(
     assert github.posted == []
 
 
-async def test_resumed_run_without_a_new_commit_is_no_changes(
+async def test_resumed_run_without_a_new_commit_goes_to_qa_on_the_existing_head(
     rig_factory: Any, tmp_path: Path, session: AsyncSession, sessionmaker: async_sessionmaker[AsyncSession]
 ) -> None:
-    """Review 6b H1: the earlier run's commit is not this run's change. The branch already has
-    hello.txt, so the agent's ``git commit`` finds nothing to commit: no-changes comment, BLOCKED,
-    nothing pushed (before the fix: reported as completed and sent to QA)."""
+    """Review 6b H1 + chunk 7 (ADR-0018): the earlier run's commit is not this run's change, so nothing
+    is pushed; but the branch already holds work, so QA checks the existing head instead of the
+    no-changes BLOCKED (a first run without commits still BLOCKs)."""
     rig: Rig = await rig_factory()
     earlier, _ = _earlier_run_then_main_moves(rig, tmp_path, {"hello.txt": "hello from odin\n"})
     task = await _task(session)
+    # This task's own earlier run pushed that head (review L1: another task's branch is not resumed work).
+    task.branch_name, task.head_sha = "odin/issue-5", earlier
+    await session.commit()
     github = FakeGitHub(body="Please add a hello.txt file.")
     with _sink(sessionmaker, task.id, rig.settings):
         await run_development(
@@ -454,9 +458,9 @@ async def test_resumed_run_without_a_new_commit_is_no_changes(
         )
     await session.commit()
 
-    assert task.state is TaskState.BLOCKED
-    (none,) = await _events(session, task, "developer.no_changes")
-    assert none["end"] == "completed" and none["resumed"] is True and none["has_new_commits"] is False
-    assert _origin_branch(rig.origin) == earlier and task.head_sha is None
-    (comment,) = github.posted
-    assert "made no new change" in comment
+    assert task.state is TaskState.QA_IN_PROGRESS
+    assert await _events(session, task, "developer.no_changes") == []
+    (done,) = await _events(session, task, "developer.completed")
+    assert done["resumed"] is True and done["has_new_commits"] is False and done["new_commits"] == 0
+    assert _origin_branch(rig.origin) == earlier and task.head_sha == earlier
+    assert github.posted == []

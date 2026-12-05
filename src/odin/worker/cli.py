@@ -39,7 +39,7 @@ from odin.sandbox.errors import SandboxError
 from odin.sandbox.push import HostBranchPublisher
 from odin.worker.loop import Worker, make_worker_id
 from odin.worker.runner import gateway_usage_recorder
-from odin.worker.steps import Step, WorkerDeps, app_github_resolver, default_steps
+from odin.worker.steps import SANDBOX_STATES, Step, WorkerDeps, app_github_resolver, default_steps
 
 log = structlog.get_logger()
 
@@ -56,7 +56,7 @@ def worker_steps(deps: WorkerDeps) -> dict[TaskState, Step]:
     if deps.context_validator is None and steps.pop(TaskState.VALIDATING_CONTEXT, None) is not None:
         log.warning("worker.step_disabled", state=TaskState.VALIDATING_CONTEXT.value, reason="no ContextValidator")
     if deps.developer is None:
-        for state in (TaskState.READY_TO_START, TaskState.IMPLEMENTING):
+        for state in SANDBOX_STATES:
             if steps.pop(state, None) is not None:
                 log.warning(
                     "worker.step_disabled", state=state.value, reason="no developer (needs ODIN_ANTHROPIC_API_KEY)"

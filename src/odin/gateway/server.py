@@ -930,8 +930,6 @@ class Gateway:
                 "Odin gateway usage log is full for this run; no further requests. Stop now.", "ledger_full"
             )
         price = price_for(fwd.model, self.cfg.prices)
-        in_rate = worst_input_price(price, fwd.cache_write)
-        out_rate = price.output / 1_000_000
         counted: int | None = None
         asked = False
         deadline = asyncio.get_running_loop().time() + self.cfg.admission_timeout
@@ -943,6 +941,10 @@ class Gateway:
                     f"Odin task budget exhausted: ${spent:.4f} spent of ${budget:.4f}. Stop now.", "budget_exhausted"
                 )
             input_tokens = fwd.input_token_bound if counted is None else counted
+            # The tier its prompt length selects (Haiku 5.5): the bound is an upper bound of the
+            # prompt, and the dearer tier is never cheaper, so this is still the worst case.
+            tier = price.for_prompt(input_tokens)
+            in_rate, out_rate = worst_input_price(tier, fwd.cache_write), tier.output / 1_000_000
             worst = input_tokens * in_rate + fwd.max_tokens * out_rate
             if worst <= remaining:
                 return self._reserve(fwd, worst, input_tokens)

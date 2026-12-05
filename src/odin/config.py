@@ -30,6 +30,16 @@ from odin.domain.developer import (
     check_template,
 )
 from odin.domain.pricing import ModelPrice, UnknownModelPrice, price_for
+from odin.domain.qa import (
+    DEFAULT_ENVIRONMENT_COMMENT,
+    DEFAULT_NO_CHECKS_COMMENT,
+    DEFAULT_ROUND_LIMIT_COMMENT,
+    ENVIRONMENT_PLACEHOLDERS,
+    MAX_CHECKS,
+    NO_CHECKS_PLACEHOLDERS,
+    ROUND_LIMIT_PLACEHOLDERS,
+    validate_checks,
+)
 
 # A docker image reference: no whitespace, never starting with '-' (so it is never read as a flag).
 IMAGE_PATTERN = r"^[a-z0-9][A-Za-z0-9._:/@-]{0,254}$"
@@ -77,7 +87,11 @@ DEFAULT_BLOCKED_CIDRS = (
 # Model prices in US dollars per million tokens (ADR-0016). Source: the Anthropic pricing page
 # (platform.claude.com/docs/en/about-claude/pricing, fetched 2026-12-04) and the claude-api skill's
 # shared/models.md + shared/prompt-caching.md (cache writes 1.25x input for the 5-minute TTL, 2x for
-# 1 hour; cache reads 0.05x on these two models). Thinking is billed as output.
+# 1 hour; cache reads 0.05x on Opus/Sonnet 5.5). Thinking is billed as output.
+# Claude Haiku 5.5 (shared/models.md, shared/model-migration.md "Migrating to Claude Haiku 5.5",
+# 2026-12-05): $0.10 / $0.50 per MTok when the prompt is 100K tokens or fewer, $0.50 / $2.50 above;
+# cache reads 0.1x the input rate, 5-minute writes 1.25x, 1-hour writes 2x, of the tier's input rate.
+# Priced with its tier (``above_tokens``, domain.pricing).
 DEFAULT_MODEL_PRICES: dict[str, dict[str, float]] = {
     "claude-opus-5-5": {"input": 4.0, "output": 20.0, "cache_write_5m": 5.0, "cache_write_1h": 8.0, "cache_read": 0.2},
     "claude-sonnet-5-5": {
@@ -87,7 +101,22 @@ DEFAULT_MODEL_PRICES: dict[str, dict[str, float]] = {
         "cache_write_1h": 4.0,
         "cache_read": 0.1,
     },
+    "claude-haiku-5-5": {
+        "input": 0.1,
+        "output": 0.5,
+        "cache_write_5m": 0.125,
+        "cache_write_1h": 0.2,
+        "cache_read": 0.01,
+        "above_tokens": 100_000,
+        "above_input": 0.5,
+        "above_output": 2.5,
+        "above_cache_write_5m": 0.625,
+        "above_cache_write_1h": 1.0,
+        "above_cache_read": 0.05,
+    },
 }
+# Product decision 27: the model of any step left unset (the cheapest one).
+DEFAULT_MODEL = "claude-haiku-5-5"
 # A model ID as sent to the Messages API.
 MODEL_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,99}$")
 # An ``anthropic-beta`` allowlist entry: an exact value, or a prefix ending in ``*``.
@@ -204,9 +233,14 @@ class Settings(BaseSettings):
     # SDK-level quick retries (connection errors, 408/409/429/5xx). The worker retries the whole
     # step with backoff on top of this, so keep it low.
     anthropic_max_retries: int = Field(default=1, ge=0, le=5)
-    # Context validation (spec §4): one structured call per evaluation.
-    context_model: str = "claude-opus-5-5"
-    # Opus 5.5 always thinks; effort is the only depth control (API default: medium). xhigh/max
+    # Models per step (product decision 27). A step's model left unset or empty is ``default_model``
+    # (the cheapest: Claude Haiku 5.5, the weakest coder; raise any step as needed). Every model must
+    # have a price in ``model_prices`` (startup fails otherwise).
+    default_model: str = DEFAULT_MODEL
+    # Context validation (spec §4): one structured call per evaluation (``output_config.format`` +
+    # ``output_config.effort``, no ``thinking`` parameter: valid on Opus 5.5, Sonnet 5.5, Haiku 5.5).
+    context_model: str = ""
+    # Opus/Haiku 5.5 think adaptively; effort is the only depth control (API default: medium). xhigh/max
     # are deliberately not allowed: thinking counts toward context_max_tokens (capped at 32000
     # because requests are not streamed), deeper effort makes truncation common, and a truncated
     # answer (stop_reason max_tokens) BLOCKs the task, i.e. every task one by one (ADR-0013).
@@ -214,22 +248,29 @@ class Settings(BaseSettings):
     # Includes thinking tokens. A truncated answer BLOCKs the task, so leave headroom.
     context_max_tokens: int = Field(default=16000, ge=1024, le=32000)
 
-    # Budget (product decision 15, ADR-0016). Per task, across all agents (context validation,
+    # Budget (product decisions 15/27, ADR-0016). Per task, across all agents (context validation,
     # developer, QA, review), computed from ``agent.usage`` tokens and the prices below. A
     # repository's ``budget_usd`` overrides it. 0 = no model call at all.
-    task_budget_usd: float = Field(default=1.0, ge=0, le=10_000)
+    task_budget_usd: float = Field(default=5.0, ge=0, le=10_000)
     # Prices per model, US dollars per million tokens (JSON object in the env var). Every model
-    # Odin may call (context model, developer models) must have one: startup fails otherwise.
-    # A dated snapshot ID (``<id>-YYYYMMDD``) uses its alias's price.
+    # Odin may call (the step models, the sandbox's allowed models) must have one: startup fails
+    # otherwise. A dated snapshot ID (``<id>-YYYYMMDD``) uses its alias's price. Optional
+    # prompt-length tier: ``above_tokens`` plus ``above_input``/``above_output``/
+    # ``above_cache_write_5m``/``above_cache_write_1h``/``above_cache_read`` (domain.pricing).
     model_prices: dict[str, dict[str, float]] = Field(default_factory=lambda: dict(DEFAULT_MODEL_PRICES))
     # Comment posted when a task's budget is used up (BLOCKED). Empty = the built-in text.
     # Placeholders: {spent}, {budget} (dollars, two decimals), {label} (trigger label as a code span).
     budget_exhausted_comment: str = ""
 
-    # Developer agent (product decisions 18/19; chunk 6b): Claude Code inside the sandbox, talking
-    # only to the per-run LLM gateway (ADR-0016).
-    developer_model: str = "claude-sonnet-5-5"
-    # Models the gateway lets the sandbox use (JSON list). Empty = only ``developer_model``.
+    # Developer agent (product decisions 18/27; chunk 6b): Claude Code inside the sandbox, talking
+    # only to the per-run LLM gateway (ADR-0016). Empty = ``default_model``.
+    developer_model: str = ""
+    # QA agent (chunk 7, ADR-0018): a second Claude Code run that checks the developer's work.
+    qa_model: str = ""
+    # Senior reviewer (chunk 8; not used yet). Empty = ``default_model``.
+    reviewer_model: str = ""
+    # Models the gateway lets the sandbox use (JSON list). Empty = the developer and QA models. When
+    # set, it must contain both.
     developer_allowed_models: tuple[str, ...] = ()
     # Wall-clock limit of one Claude Code run in the sandbox. Reaching it stops the run like an
     # exhausted budget: the work so far is pushed, a comment explains, the task is BLOCKED.
@@ -270,6 +311,34 @@ class Settings(BaseSettings):
     # (network, timeout, GitHub 5xx), this many seconds apart. Then: comment + BLOCKED.
     developer_push_attempts: int = Field(default=3, ge=1, le=10)
     developer_push_retry_seconds: float = Field(default=10, ge=0, le=300)
+
+    # QA agent and the developer <-> QA loop (chunk 7, product decisions 24-26, ADR-0018).
+    # Default check commands (JSON object name -> shell command, run with ``sh -c`` in the sandbox)
+    # for repositories without their own ``checks``. Both empty: the detected stack's test command
+    # (``test_command`` override / ``ODIN_SANDBOX_TEST_<STACK>``). Still nothing: comment + BLOCKED
+    # (QA never approves on zero checks). Operator configuration only, never read from the
+    # repository (the code being checked could change it).
+    qa_checks: dict[str, str] = Field(default_factory=dict)
+    # Wall-clock and turn limits of one QA Claude Code run (reaching either: comment + BLOCKED).
+    qa_timeout_seconds: float = Field(default=1800, gt=0, le=6 * 3600)
+    qa_max_turns: int = Field(default=100, ge=1, le=10_000)
+    # Odin runs the checks itself (zero tokens) before the QA agent: each one's time limit.
+    qa_check_timeout_seconds: float = Field(default=900, gt=0, le=6 * 3600)
+    # How much of a check's output (its end) Odin keeps as evidence and shows the developer.
+    qa_output_tail_chars: int = Field(default=3000, ge=200, le=50_000)
+    # The QA agent's JSON report is refused if larger than this (it is sandbox-written: untrusted).
+    qa_report_max_bytes: int = Field(default=256 * 1024, ge=4096, le=4 * 1024 * 1024)
+    # The developer's closing summary passed to QA is cut to this many characters.
+    qa_summary_max_chars: int = Field(default=4000, ge=200, le=50_000)
+    # Comment when the fix-round limit (repository ``max_fix_iterations``) is reached with blocking
+    # findings open: BLOCKED. Empty = built-in text. Placeholders: {rounds}, {findings} (Odin's list
+    # of the open findings, sanitised), {progress}, {label}.
+    qa_round_limit_comment: str = ""
+    # Comment when no check command is configured or detected: BLOCKED. Placeholder: {label}.
+    qa_no_checks_comment: str = ""
+    # Comment when checks fail because of the environment, not the code (spec §6): BLOCKED.
+    # Placeholders: {checks} (the failing check names as code spans), {label}.
+    qa_environment_comment: str = ""
 
     # Claude Code, the developer agent's CLI (ADR-0017). The worker downloads this pinned version's
     # standalone Linux binary once (verified against the release manifest's SHA-256) into the cache
@@ -481,12 +550,57 @@ class Settings(BaseSettings):
             ModelPrice.from_mapping(price)
         return value
 
-    @field_validator("developer_model", "context_model")
+    @field_validator("default_model")
     @classmethod
     def _model_id(cls, value: str) -> str:
         if not MODEL_ID_RE.fullmatch(value):
             raise ValueError("invalid model ID")
         return value
+
+    @field_validator("developer_model", "context_model", "qa_model", "reviewer_model")
+    @classmethod
+    def _step_model_id(cls, value: str) -> str:
+        value = value.strip()
+        if value and not MODEL_ID_RE.fullmatch(value):
+            raise ValueError("invalid model ID")
+        return value
+
+    @model_validator(mode="after")
+    def _step_models_default(self) -> "Settings":
+        """Decision 27: a step's model left unset or empty is ``default_model``."""
+        for name in ("context_model", "developer_model", "qa_model", "reviewer_model"):
+            if not getattr(self, name):
+                setattr(self, name, self.default_model)
+        return self
+
+    @field_validator("qa_checks")
+    @classmethod
+    def _qa_checks(cls, value: dict[str, str]) -> dict[str, str]:
+        return validate_checks(value)
+
+    @field_validator("qa_round_limit_comment")
+    @classmethod
+    def _round_limit_comment(cls, value: str) -> str:
+        return check_template(value, ROUND_LIMIT_PLACEHOLDERS, "ODIN_QA_ROUND_LIMIT_COMMENT")
+
+    @field_validator("qa_no_checks_comment")
+    @classmethod
+    def _no_checks_comment(cls, value: str) -> str:
+        return check_template(value, NO_CHECKS_PLACEHOLDERS, "ODIN_QA_NO_CHECKS_COMMENT")
+
+    @field_validator("qa_environment_comment")
+    @classmethod
+    def _environment_comment(cls, value: str) -> str:
+        return check_template(value, ENVIRONMENT_PLACEHOLDERS, "ODIN_QA_ENVIRONMENT_COMMENT")
+
+    def round_limit_comment_template(self) -> str:
+        return self.qa_round_limit_comment if self.qa_round_limit_comment.strip() else DEFAULT_ROUND_LIMIT_COMMENT
+
+    def no_checks_comment_template(self) -> str:
+        return self.qa_no_checks_comment if self.qa_no_checks_comment.strip() else DEFAULT_NO_CHECKS_COMMENT
+
+    def environment_comment_template(self) -> str:
+        return self.qa_environment_comment if self.qa_environment_comment.strip() else DEFAULT_ENVIRONMENT_COMMENT
 
     @field_validator("developer_allowed_models")
     @classmethod
@@ -560,10 +674,13 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _models_priced(self) -> "Settings":
-        if self.developer_allowed_models and self.developer_model not in self.developer_allowed_models:
+        allowed = self.developer_allowed_models
+        if allowed and self.developer_model not in allowed:
             raise ValueError("ODIN_DEVELOPER_MODEL must be one of ODIN_DEVELOPER_ALLOWED_MODELS")
+        if allowed and self.qa_model not in allowed:
+            raise ValueError("ODIN_QA_MODEL must be one of ODIN_DEVELOPER_ALLOWED_MODELS (the sandbox runs it)")
         prices = self.price_table()
-        for model in (self.context_model, *self.developer_models()):
+        for model in (self.context_model, self.reviewer_model, *self.developer_models()):
             try:
                 price_for(model, prices)
             except UnknownModelPrice:
@@ -576,18 +693,22 @@ class Settings(BaseSettings):
         ``sandbox_max_age_seconds``, whoever runs them (QA-6b F6). It must never catch a live
         developer run: its age bound is the longest a run may take (clone, create, Claude Code
         download, the run itself, and a margin of ten docker calls for the rest)."""
+        # The QA step (ADR-0018): install, at most MAX_CHECKS checks, then the QA agent.
+        qa_run = (
+            self.sandbox_exec_timeout_seconds + MAX_CHECKS * self.qa_check_timeout_seconds + self.qa_timeout_seconds
+        )
         longest = (
             self.sandbox_clone_timeout_seconds
             + self.sandbox_create_timeout_seconds
             + self.claude_code_download_timeout_seconds
-            + self.developer_timeout_seconds
+            + max(self.developer_timeout_seconds, qa_run)
             + 10 * self.sandbox_docker_timeout_seconds
         )
         if self.sandbox_max_age_seconds <= longest:
             raise ValueError(
-                f"ODIN_SANDBOX_MAX_AGE_SECONDS must exceed the longest developer run ({longest:.0f} s: "
-                "ODIN_DEVELOPER_TIMEOUT_SECONDS plus the clone, create, download and docker timeouts), "
-                "or the startup sweep could remove a running sandbox"
+                f"ODIN_SANDBOX_MAX_AGE_SECONDS must exceed the longest developer or QA run ({longest:.0f} s: "
+                "ODIN_DEVELOPER_TIMEOUT_SECONDS, or the install, check and QA timeouts, plus the clone, create, "
+                "download and docker timeouts), or the startup sweep could remove a running sandbox"
             )
         return self
 
@@ -601,8 +722,9 @@ class Settings(BaseSettings):
         return {m: ModelPrice.from_mapping(p) for m, p in self.model_prices.items()}
 
     def developer_models(self) -> tuple[str, ...]:
-        """Models the LLM gateway allows (``developer_allowed_models``, else the developer model)."""
-        return self.developer_allowed_models or (self.developer_model,)
+        """Models the LLM gateway allows the sandbox (``developer_allowed_models``, else the developer
+        and QA models: both run in sandboxes behind the gateway)."""
+        return self.developer_allowed_models or tuple(dict.fromkeys((self.developer_model, self.qa_model)))
 
     def budget_comment_template(self) -> str:
         return self.budget_exhausted_comment if self.budget_exhausted_comment.strip() else DEFAULT_BUDGET_COMMENT

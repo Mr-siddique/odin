@@ -140,6 +140,7 @@ def settings() -> Settings:
         anthropic_timeout_seconds=5,
         context_max_tokens=8000,
         context_effort="high",
+        context_model="claude-opus-5-5",
     )
 
 

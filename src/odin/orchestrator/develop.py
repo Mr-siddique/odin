@@ -1,7 +1,14 @@
-"""Developer step (chunk 6b, ADR-0017): Claude Code implements the issue in the task's sandbox and
-Odin publishes ``odin/issue-<n>``.
+"""Developer step (chunk 6b, ADR-0017; fix rounds chunk 7, ADR-0018): Claude Code implements the
+issue (or answers QA's open findings) in the task's sandbox and Odin publishes ``odin/issue-<n>``.
 
-Flow of ``run_development`` (state IMPLEMENTING; caller commits):
+Flow of ``run_development`` (state IMPLEMENTING or FIXING; caller commits):
+
+0. Fix round (ADR-0018): when the latest QA round left blocking findings open (``LoopContext``, read
+   by the runner), the prompt carries only those findings with their reasoning (spec §8) and Odin's
+   rules ask for one answer per finding (fixed / disputed + why) in ``.git/odin/responses.json``,
+   which Odin validates (``domain.qa.parse_responses``) and stores on the findings for QA's next
+   round. This happens in FIXING and also in IMPLEMENTING when a BLOCKED task was resumed by the
+   label (the resumed run gets the still-open findings).
 
 1. Budget left = task budget - spend so far (decision 15). None left: comment + BLOCKED, no sandbox.
 2. Slow work, no database statement yet (ADR-0012): GitHub reads (agent guides, the issue with
@@ -13,10 +20,11 @@ Flow of ``run_development`` (state IMPLEMENTING; caller commits):
    the gateway's records first: drained, never just removed).
 3. Outcome (``domain.developer.RunEnd``):
    - completed with new commits (the branch tip moved from the head the run started at): publish
-     it from the host (``sandbox.push``), record the head, move to QA_IN_PROGRESS (chunk 7 picks
-     it up; no PR, that is chunk 10);
-   - completed without a new commit (on a resumed branch the earlier runs' commits don't count):
-     comment + BLOCKED (nothing new to review);
+     it from the host (``sandbox.push``), record the head, move to QA_IN_PROGRESS (the QA step,
+     ``orchestrator.qa``; no PR, that is chunk 9);
+   - completed without a new commit on a branch that already holds work (a fix round whose answers
+     are disputes, a resumed task): QA_IN_PROGRESS on the existing head (QA decides);
+   - completed without a new commit and no earlier work: comment + BLOCKED (nothing to review);
    - budget refused by the gateway, time limit, turn limit: publish what there is (decision 20:
      the partial branch, no PR), comment with spend and progress, BLOCKED;
    - anything else after Claude Code started (it failed, e.g. API errors after its own retries;
@@ -63,6 +71,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from odin.agents.claude_code import (
     PROMPT_FILE,
+    RESPONSES_FILE,
     STREAM_TAIL_FILE,
     SYSTEM_FILE,
     TAIL_COMMAND,
@@ -71,10 +80,14 @@ from odin.agents.claude_code import (
     classify_run,
     claude_command,
     commit_leftovers_command,
+    fix_rules,
     parse_stream,
+    result_text,
+    resumed_note,
     system_prompt,
     user_prompt,
 )
+from odin.agents.claude_qa import remove_file_command
 from odin.agents.usage import report_usage
 from odin.config import Settings
 from odin.db.models import Clarification, Task
@@ -89,6 +102,7 @@ from odin.domain.developer import (
     render_stopped,
     stop_reason_text,
 )
+from odin.domain.qa import FindingResponse, InvalidAgentFile, PriorFinding, parse_responses, resolve_checks
 from odin.domain.states import TaskState
 from odin.failures import classify_failure
 from odin.github.client import GitHubGateway
@@ -103,6 +117,7 @@ from odin.sandbox.protocols import ExecResult, Sandbox, Workspace, WorkspaceSpec
 from odin.sandbox.push import REJECTION_KINDS, BranchPublisher, PushRejected, PushResult
 from odin.services.budget import budget_for
 from odin.services.checkpoints import Checkpoint, save_checkpoint
+from odin.services.findings import LoopContext, record_responses
 from odin.services.tasks import ensure_not_superseded, record_event, transition
 
 log = structlog.get_logger()
@@ -155,6 +170,11 @@ class RunReport:
     # Set when the run's work could not be exported from the sandbox (redacted, capped): failure
     # export_error.
     export_error: str | None = None
+    # The agent's closing message (agent text: for QA's prompt only, never logged; not in as_payload).
+    summary_text: str = ""
+    # A fix round's validated answers (``FindingResponse`` dumps), or why the file was refused.
+    responses: list[dict[str, Any]] | None = None
+    responses_error: str | None = None
 
     def as_payload(self) -> dict[str, Any]:
         refusals = [e for e in self.gateway_events if e.get("event") == "refused"]
@@ -184,10 +204,11 @@ class RunReport:
         )
 
 
-def new_run_id(claim_version: int) -> str:
+def new_run_id(claim_version: int, prefix: str = "d") -> str:
     """Unique per attempt: gateway usage records are identified by ``(task, run_id, seq)``, so a
-    retry must never reuse an earlier attempt's run id (its records would be taken as duplicates)."""
-    return f"d{claim_version}-{uuid.uuid4().hex[:10]}"
+    retry must never reuse an earlier attempt's run id (its records would be taken as duplicates).
+    ``prefix``: ``d`` developer, ``q`` QA."""
+    return f"{prefix}{claim_version}-{uuid.uuid4().hex[:10]}"
 
 
 async def run_development(
@@ -200,17 +221,21 @@ async def run_development(
     spent_usd: float,
     run_id: str,
     checkpoint: Checkpoint | None = None,
+    loop: LoopContext | None = None,
 ) -> None:
     """Implement the issue (see the module docstring). Raises ``SandboxError`` / GitHub errors for
     infrastructure before Claude Code starts, ``TaskSuperseded`` when the task changed before a
     comment or state change. Caller commits.
 
+    ``loop``: earlier QA rounds (``services.findings.load_loop_context``, read by the runner); its
+    open findings make this a fix round.
+
     ``checkpoint``: what an earlier attempt of this step saved (``services.checkpoints``). An
     outcome checkpoint means the run and its push are done (only the comment and the state change
     are left); anything else means an earlier attempt started Claude Code and never recorded an
     outcome. Neither starts a sandbox again (decision 22)."""
-    if task.state is not TaskState.IMPLEMENTING:
-        raise ValueError(f"task {task.id} is {task.state}, expected IMPLEMENTING")
+    if task.state not in (TaskState.IMPLEMENTING, TaskState.FIXING):
+        raise ValueError(f"task {task.id} is {task.state}, expected IMPLEMENTING or FIXING")
     if session.is_modified(task):
         raise ValueError(f"task {task.id} has unflushed changes; the developer step needs a clean task")
     claimed_version = task.version
@@ -270,15 +295,23 @@ async def run_development(
         ),
         llm_budget_usd=remaining,
     )
-    prompt = user_prompt(snapshot, task.validated_requirements, settings)
+    findings = loop.open_findings if loop is not None else ()
+    prompt = user_prompt(snapshot, task.validated_requirements, settings, findings=findings)
+    checks = _checks_for_hint(settings, repo.checks)
     with tempfile.TemporaryDirectory(prefix="odin-dev-", dir=deps.tmp_dir) as tmp:
         bundle = Path(tmp) / "branch.bundle"
         report = await _run_in_sandbox(
-            deps, spec, settings, bundle, docs=docs, prompt=prompt, repository=repo.full_name
-        )
+            deps, spec, settings, bundle, docs=docs, prompt=prompt, repository=repo.full_name, findings=findings,
+            checks=checks,
+        )  # fmt: skip
         spent_after = spent_usd + report.llm_cost_usd
         log.info("developer.run_ended", task_id=task.id, run_id=run_id, **report.as_payload())
-        payload = report.as_payload() | {"run_id": run_id, "budget_usd": budget, "spent_usd": round(spent_after, 6)}
+        payload = report.as_payload() | {
+            "run_id": run_id, "budget_usd": budget, "spent_usd": round(spent_after, 6),
+            "fix_round": bool(findings), "open_findings": [f.key for f in findings], "summary": report.summary_text,
+        }  # fmt: skip
+        if findings:
+            payload |= {"responses": report.responses, "responses_error": report.responses_error}
         failure = "export_error" if report.export_error else "agent_error" if report.end is RunEnd.FAILED else None
         outcome = PendingOutcome(
             end=RunEnd.FAILED if failure else report.end, pushed=None, push_rejected=None, spent_usd=spent_after,
@@ -450,6 +483,7 @@ async def _finish(
     payload, pushed = outcome.payload, outcome.pushed
     branch = branch_for_issue(task.issue_number)
     label = code_span(repo.trigger_label)
+    await _store_responses(session, task, payload)
 
     if outcome.push_rejected is not None:
         kind = outcome.push_rejected
@@ -489,7 +523,16 @@ async def _finish(
         return
 
     if pushed is None or pushed.new_commits == 0:
-        # Nothing new to review (``new_commits`` 0 is defensive: the export and the publisher's
+        earlier = _earlier_work(payload, task.head_sha)
+        if earlier is not None:
+            # ADR-0018: nothing new, but the branch holds work (a fix round that only disputed, a
+            # resumed task): QA tests the existing head and decides.
+            await ensure_not_superseded(session, task.id, claimed_version)
+            task.branch_name, task.head_sha = branch, earlier
+            record_event(session, task, "developer.completed", dict(payload) | {"head_sha": earlier, "new_commits": 0})
+            await transition(session, task, TaskState.QA_IN_PROGRESS, f"no new commit; QA on {earlier[:12]}")
+            return
+        # Nothing to review (``new_commits`` 0 is defensive: the export and the publisher's
         # ancestry check make it at least 1 whenever there is a push).
         body = f"{CLARIFICATION_MARKER}\n" + render_no_changes(settings.no_changes_comment_template(), label=label)
         await ensure_not_superseded(session, task.id, claimed_version)
@@ -545,6 +588,41 @@ async def _stop(
     await transition(session, task, TaskState.BLOCKED, f"developer stopped: {reason}")
 
 
+def _earlier_work(payload: Mapping[str, Any], task_head: str | None) -> str | None:
+    """The head the run started at, if the branch already held **this task's** work then: resumed,
+    ahead of the default branch, and at the head this task pushed (``task.head_sha``). A new task
+    that found an old ``odin/issue-<n>`` from an earlier (failed/cancelled) task gets None (review
+    L1): its run made no change, so the existing no-changes path applies."""
+    start, base = payload.get("start_sha"), payload.get("base_sha")
+    resumed = payload.get("resumed") is True
+    if resumed and isinstance(start, str) and start and start != base and start == task_head:
+        return start
+    return None
+
+
+async def _store_responses(session: AsyncSession, task: Task, payload: Mapping[str, Any]) -> None:
+    """A fix round's validated answers onto the open findings they answer (``services.findings``).
+    The payload was built by Odin (or read back from Odin's checkpoint): re-validated anyway."""
+    raw = payload.get("responses")
+    if not isinstance(raw, list) or not raw:
+        return
+    try:
+        answers = [FindingResponse.model_validate(r) for r in raw]
+    except ValueError:
+        log.warning("developer.responses_unreadable", task_id=task.id)
+        return
+    await record_responses(session, task.id, answers)
+
+
+def _checks_for_hint(settings: Settings, repository_checks: Mapping[str, Any] | None) -> dict[str, str]:
+    """The checks QA will run, for the developer's prompt (the stack's test command is shown by
+    ``_commands_hint`` anyway). Invalid stored checks: none shown (QA refuses them)."""
+    try:
+        return resolve_checks(repository_checks, settings.qa_checks, None)
+    except ValueError:
+        return {}
+
+
 def _record_branch(task: Task, pushed: PushResult | None) -> None:
     """Only after the last pre-post version check: changing the task earlier would autoflush and
     make the check report the task as superseded by this very step."""
@@ -553,10 +631,10 @@ def _record_branch(task: Task, pushed: PushResult | None) -> None:
         task.head_sha = pushed.tip
 
 
-async def _report_usage(records: Sequence[GatewayUsage]) -> float:
+async def _report_usage(records: Sequence[GatewayUsage], role: str = "developer") -> float:
     """Report every gateway record (idempotent downstream). Returns the run's total so far."""
     for record in records:
-        await report_usage(record.as_agent_usage())
+        await report_usage(record.as_agent_usage(role))
     return sum(r.cost_usd for r in records)
 
 
@@ -569,6 +647,8 @@ async def _run_in_sandbox(
     docs: Sequence[str],
     prompt: str,
     repository: str,
+    findings: Sequence[PriorFinding] = (),
+    checks: Mapping[str, str] | None = None,
 ) -> RunReport:
     ws = await deps.sandbox.create(spec)
     try:
@@ -576,7 +656,12 @@ async def _run_in_sandbox(
         rules = system_prompt(
             repository=repository, branch=ws.branch, agent_docs=docs, workspace=settings.sandbox_workspace_dir
         )
-        await ws.write_file(SYSTEM_FILE, (rules + _commands_hint(ws)).encode())
+        rules += resumed_note(ws.resumed and ws.head_sha != ws.base_sha) + _commands_hint(ws, checks or {})
+        if findings:
+            rules += fix_rules()
+            # Only this run's answers count: nothing the sandbox left there before.
+            await ws.exec(remove_file_command(RESPONSES_FILE), timeout=settings.sandbox_docker_timeout_seconds)
+        await ws.write_file(SYSTEM_FILE, rules.encode())
         await ws.write_file(PROMPT_FILE, prompt.encode())
         # Decision 22: from here on Odin never runs Claude Code again by itself. The marker is
         # committed before the launch (or nothing is launched), so even a crash mid-run is seen
@@ -587,7 +672,7 @@ async def _run_in_sandbox(
         exited: ExecResult | None = None
         try:
             exited = await ws.exec(claude_command(binary, settings), timeout=settings.developer_timeout_seconds)
-            return await _after_run(ws, exited, settings, bundle)
+            return await _after_run(ws, exited, settings, bundle, findings)
         except SandboxSecurityError:
             raise
         except Exception as exc:
@@ -605,8 +690,11 @@ def _exited_cleanly(res: ExecResult | None) -> bool:
     return res is not None and res.exit_code == 0 and not res.timed_out
 
 
-async def _after_run(ws: Workspace, res: ExecResult, settings: Settings, bundle: Path) -> RunReport:
-    summary = await _read_summary(ws)
+async def _after_run(
+    ws: Workspace, res: ExecResult, settings: Settings, bundle: Path, findings: Sequence[PriorFinding] = ()
+) -> RunReport:
+    summary, text = await _read_stream(ws, settings.qa_summary_max_chars)
+    responses, responses_error = await _read_responses(ws, settings, findings) if findings else (None, None)
     events = await _gateway_events(ws)  # diagnostics only
     leftovers = await ws.exec(commit_leftovers_command(settings), timeout=settings.sandbox_docker_timeout_seconds)
     if not leftovers.ok and leftovers.exit_code != 3:
@@ -656,7 +744,28 @@ async def _after_run(ws: Workspace, res: ExecResult, settings: Settings, bundle:
         gateway_events=events,
         llm_cost_usd=cost,
         export_error=export_error,
+        summary_text=text,
+        responses=responses,
+        responses_error=responses_error,
     )
+
+
+async def _read_responses(
+    ws: Workspace, settings: Settings, findings: Sequence[PriorFinding]
+) -> tuple[list[dict[str, Any]] | None, str | None]:
+    """A fix round's answers file, validated (``domain.qa.parse_responses``): the answers, or why
+    they were refused (then QA sees every open finding as unanswered)."""
+    try:
+        raw = await ws.read_file(RESPONSES_FILE)
+        parsed = parse_responses(raw, max_bytes=settings.qa_report_max_bytes, open_ids=[f.key for f in findings])
+    except FileNotFoundError:
+        return None, "no responses file"
+    except InvalidAgentFile as exc:
+        return None, exc.reason
+    except SandboxError as exc:
+        log.warning("developer.responses_unreadable", container=ws.name, error=type(exc).__name__)
+        return None, "responses file could not be read"
+    return [r.model_dump() for r in parsed.responses], None
 
 
 async def _salvage(
@@ -704,28 +813,30 @@ async def _salvage(
     )
 
 
-async def _cleanup(ws: Workspace) -> None:
+async def _cleanup(ws: Workspace, role: str = "developer") -> None:
     await ws.destroy()
     try:
-        await _report_usage(await ws.llm_usage())
+        await _report_usage(await ws.llm_usage(), role)
     except Exception:
         log.error("developer.usage_after_destroy_failed", container=ws.name, exc_info=True)
 
 
-async def _read_summary(ws: Workspace) -> StreamSummary | None:
-    """Claude Code's result from its event stream (empty if there is none); None if the sandbox
-    failed while reading it (review 22 L5)."""
+async def _read_stream(ws: Workspace, text_limit: int) -> tuple[StreamSummary | None, str]:
+    """Claude Code's result from its event stream (empty if there is none; None if the sandbox
+    failed while reading it, review 22 L5) and its closing message (``result_text``, for the next
+    agent)."""
     try:
         tail = await ws.exec(TAIL_COMMAND)
         if not tail.ok:
-            return StreamSummary()
+            return StreamSummary(), ""
         data = await ws.read_file(STREAM_TAIL_FILE)
     except FileNotFoundError:
-        return StreamSummary()
+        return StreamSummary(), ""
     except SandboxError:
         log.warning("developer.stream_unreadable", container=ws.name, exc_info=True)
-        return None
-    return parse_stream(data.decode("utf-8", "replace").splitlines())
+        return None, ""
+    lines = data.decode("utf-8", "replace").splitlines()
+    return parse_stream(lines), result_text(lines, text_limit)
 
 
 async def _gateway_events(ws: Workspace) -> list[dict[str, object]]:
@@ -738,15 +849,16 @@ async def _gateway_events(ws: Workspace) -> list[dict[str, object]]:
         return []
 
 
-def _commands_hint(ws: Workspace) -> str:
+def _commands_hint(ws: Workspace, checks: Mapping[str, str] | None = None) -> str:
     """The repository's install/test commands as Odin's configuration knows them (operator config
-    or Odin's stack detection; no repository text)."""
+    or Odin's stack detection; no repository text), and the checks Odin's QA runs."""
     profile = ws.profile
     lines = []
     if profile.install_command:
         lines.append(f"- install dependencies: `{profile.install_command}`")
     if profile.test_command:
         lines.append(f"- run the tests: `{profile.test_command}`")
+    lines.extend(f"- QA check `{name}`: `{command}`" for name, command in (checks or {}).items())
     if not lines:
         return ""
     return (

@@ -52,7 +52,7 @@ DEFAULT_PUSH_REJECTED_COMMENT = (
 
 DEFAULT_FAILED_COMMENT = (
     "Odin stopped working on this issue: {reason}. It has spent ${spent} of its ${budget} budget. {progress} "
-    "No pull request was opened, and Odin will not run the developer agent again by itself. A maintainer can "
+    "No pull request was opened, and Odin will not run its agents again by itself. A maintainer can "
     "remove and re-add the {label} label to try again."
 )
 
@@ -76,6 +76,16 @@ FAILURE_REASONS = {
         "or the worker's disk failed)"
     ),
     "push_error": "its work could not be pushed to GitHub",
+    # The QA step (chunk 7, ADR-0018).
+    "qa_error": "the QA agent (Claude Code) ended with an error",
+    "qa_interrupted": (
+        "its QA run was interrupted (the worker stopped or lost the task while the QA agent was working)"
+    ),
+    "qa_report_invalid": "the QA agent did not produce a valid report",
+    "branch_moved": (
+        "its branch no longer points at the commit Odin's developer pushed (someone else pushed to it), and "
+        "Odin only approves the commit it made"
+    ),
 }
 
 # ``{reason}`` of the push-rejected comment, per ``sandbox.push.REJECTION_KINDS``: fixed phrases, never
@@ -115,15 +125,16 @@ def check_template(template: str, allowed: Iterable[str], setting: str) -> str:
     return template
 
 
-def stop_reason_text(end: RunEnd, *, timeout_seconds: float, max_turns: int) -> str:
-    """A fixed phrase for the stopped comment's ``{reason}``."""
+def stop_reason_text(end: RunEnd, *, timeout_seconds: float, max_turns: int, agent: str = "") -> str:
+    """A fixed phrase for the stopped comment's ``{reason}``. ``agent``: e.g. ``"QA "`` to say whose
+    limit it was (empty: the developer's, as before)."""
     if end is RunEnd.BUDGET:
         return "its budget is used up"
     if end is RunEnd.TIMEOUT:
         minutes = max(1, round(timeout_seconds / 60))
-        return f"it reached its time limit of {minutes} minute{'s' if minutes != 1 else ''}"
+        return f"it reached its {agent}time limit of {minutes} minute{'s' if minutes != 1 else ''}"
     if end is RunEnd.MAX_TURNS:
-        return f"it reached its limit of {max_turns} agent turns"
+        return f"it reached its {agent}limit of {max_turns} agent turns"
     raise ValueError(f"{end} is not a limit")
 
 

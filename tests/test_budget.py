@@ -52,7 +52,7 @@ def _settings(**kw: Any) -> Settings:
         github_bot_login="odin-bot",
         anthropic_api_key=SecretStr("sk-ant-test-" + "x" * 30),
         anthropic_max_retries=0,
-        **kw,
+        **({"task_budget_usd": 1.0, "context_model": "claude-opus-5-5"} | kw),
     )
 
 
@@ -60,10 +60,13 @@ def _settings(**kw: Any) -> Settings:
 
 
 def test_budget_and_developer_defaults() -> None:
+    """Decision 27: $5 per task; every step's model defaults to the cheapest, Claude Haiku 5.5."""
     s = Settings(_env_file=None)  # type: ignore[call-arg]
-    assert s.task_budget_usd == 1.0
-    assert s.developer_model == "claude-sonnet-5-5" and s.developer_models() == ("claude-sonnet-5-5",)
-    assert set(s.price_table()) == {"claude-opus-5-5", "claude-sonnet-5-5"}
+    assert s.task_budget_usd == 5.0
+    assert s.default_model == "claude-haiku-5-5"
+    assert s.context_model == s.developer_model == s.qa_model == s.reviewer_model == "claude-haiku-5-5"
+    assert s.developer_models() == ("claude-haiku-5-5",)
+    assert set(s.price_table()) == {"claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"}
     assert s.budget_comment_template() == DEFAULT_BUDGET_COMMENT
 
 

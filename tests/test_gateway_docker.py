@@ -110,7 +110,8 @@ def _settings(tmp_path: Path, **kw: Any) -> Settings:
         sandbox_cpus=1.0,
         sandbox_pids_limit=128,
         sandbox_label_prefix=PREFIX,
-        **kw,
+        # Pinned: these tests were written for the pre-chunk-7 defaults (Sonnet, $1).
+        **({"default_model": "claude-sonnet-5-5", "task_budget_usd": 1.0} | kw),
     )
 
 

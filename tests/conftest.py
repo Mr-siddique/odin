@@ -71,6 +71,12 @@ def settings() -> Settings:
         github_bot_login="odin-bot",
         # Hermetic: never pick up a real key from a developer's .env.
         anthropic_api_key=SecretStr(""),
+        # Pinned so the tests don't depend on the defaults (decision 27 changed them; tests of the
+        # defaults build ``Settings`` themselves).
+        task_budget_usd=1.0,
+        context_model="claude-opus-5-5",
+        developer_model="claude-sonnet-5-5",
+        qa_model="claude-sonnet-5-5",
     )
 
 

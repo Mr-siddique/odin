@@ -10,9 +10,10 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from odin.api.deps import require_api_token
-from odin.config import IMAGE_PATTERN
+from odin.config import IMAGE_PATTERN, Settings, get_settings
 from odin.db.models import Approval, Clarification, Finding, Repository, Task, TaskEvent
 from odin.db.session import get_session
+from odin.domain.qa import validate_checks
 from odin.domain.states import ACTIVE_STATES, TaskState
 
 router = APIRouter(dependencies=[Depends(require_api_token)], tags=["dashboard"])
@@ -33,6 +34,14 @@ class _RepositorySettings(BaseModel):
     test_command: str | None = Field(default=None, max_length=4000)
     # Per-task budget in US dollars (ADR-0016); None = ODIN_TASK_BUDGET_USD.
     budget_usd: float | None = Field(default=None, ge=0, le=10_000, allow_inf_nan=False)
+    # QA check commands, name -> command (decision 25, ADR-0018). Operator config only: never read
+    # from the repository. Empty (or null) = ODIN_QA_CHECKS, else the detected stack's test command.
+    checks: dict[str, Any] | None = None
+
+    @field_validator("checks")
+    @classmethod
+    def _checks(cls, v: dict[str, Any] | None) -> dict[str, str]:
+        return validate_checks(v or {})
 
     @field_validator("sandbox_image")
     @classmethod
@@ -63,8 +72,8 @@ class RepositoryIn(_RepositorySettings):
     full_name: str
     trigger_label: str = "agent"
     default_branch: str = "main"
-    max_fix_iterations: int = 3
-    checks: dict[str, Any] = {}
+    # Fix rounds before the loop stops (decision 12); None = ODIN_DEFAULT_MAX_FIX_ITERATIONS.
+    max_fix_iterations: int | None = Field(default=None, ge=0, le=20)
 
     @field_validator("trigger_label")
     @classmethod
@@ -79,6 +88,14 @@ class RepositoryPatch(_RepositorySettings):
 
     model_config = ConfigDict(extra="forbid")
     trigger_label: str | None = None
+    max_fix_iterations: int | None = Field(default=None, ge=0, le=20)
+
+    @field_validator("max_fix_iterations")
+    @classmethod
+    def _max_fix(cls, v: int | None) -> int:
+        if v is None:
+            raise ValueError("max_fix_iterations can't be null")
+        return v
 
     @field_validator("trigger_label")
     @classmethod
@@ -141,8 +158,14 @@ class TaskDetail(TaskSummary):
 
 
 @router.post("/repositories", response_model=RepositoryOut, status_code=201)
-async def create_repository(body: RepositoryIn, session: Session) -> Repository:
-    repo = Repository(**body.model_dump())
+async def create_repository(
+    body: RepositoryIn, session: Session, settings: Annotated[Settings, Depends(get_settings)]
+) -> Repository:
+    data = body.model_dump()
+    data["checks"] = data["checks"] or {}
+    if data["max_fix_iterations"] is None:
+        data["max_fix_iterations"] = settings.default_max_fix_iterations
+    repo = Repository(**data)
     session.add(repo)
     await session.commit()
     return repo

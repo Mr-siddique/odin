@@ -52,10 +52,11 @@ from odin.services.checkpoints import (
     checkpoint_sink,
     load_checkpoint,
 )
+from odin.services.findings import load_loop_context
 from odin.services.tasks import TaskSuperseded, is_superseded, record_event, transition
 from odin.worker.leases import Claim, as_utc, release_lease, renew_lease
 from odin.worker.outcomes import Outcome, RunResult
-from odin.worker.steps import Clock, Step, StepContext, StepRegistry, WorkerConfigError, WorkerDeps
+from odin.worker.steps import LOOP_STATES, Clock, Step, StepContext, StepRegistry, WorkerConfigError, WorkerDeps
 
 log = structlog.get_logger()
 
@@ -173,6 +174,8 @@ async def _run_step(
                 ctx,
                 task_spend_usd=await task_spend(session, task.id, prices),
                 checkpoint=await load_checkpoint(session, task.id, claim.state, scope),
+                # Earlier QA rounds for the developer <-> QA loop (ADR-0018).
+                loop=await load_loop_context(session, task.id) if claim.state in LOOP_STATES else None,
             )
             # End the read transaction before the step's slow work (LLM, GitHub): no connection
             # sits idle in a transaction for minutes. Correctness does not need it: the ORM flush

@@ -45,6 +45,9 @@ class Repository(Base):
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     trigger_label: Mapped[str] = mapped_column(String(100), default="agent")
     default_branch: Mapped[str] = mapped_column(String(255), default="main")
+    # Set from ``ODIN_DEFAULT_MAX_FIX_ITERATIONS`` by the only code that creates repositories
+    # (``POST /api/repositories``), so this ORM default never decides a real repository's limit; it
+    # only fills rows built directly (tests). Python-side only: no server default, no migration.
     max_fix_iterations: Mapped[int] = mapped_column(Integer, default=3)
     # Repo-specific QA commands, e.g. {"lint": "ruff check .", "test": "pytest"}.
     checks: Mapped[dict[str, Any]] = mapped_column(default=dict)
@@ -226,19 +229,35 @@ class Approval(Base):
 
 
 class Finding(Base):
-    """A structured QA/review finding (spec §7 "Review output")."""
+    """A structured QA/review finding (spec §7 "Review output"; protocol of decision 24, ADR-0018).
+
+    One row per finding per round (``approval_id``). ``key`` is the agent's finding id, stable across
+    rounds; ``status`` (blocking rows): open -> resolved (on ``resolved_in_sha``) or reraised (a later
+    round's row carries it on); non-blocking rows are ``info`` (``services.findings``)."""
 
     __tablename__ = "findings"
 
     id: Mapped[int] = mapped_column(primary_key=True)
     task_id: Mapped[int] = mapped_column(ForeignKey("tasks.id"), index=True)
     approval_id: Mapped[int] = mapped_column(ForeignKey("approvals.id"), index=True)
+    key: Mapped[str] = mapped_column(String(64), default="", server_default="")
     severity: Mapped[str] = mapped_column(String(32))
+    category: Mapped[str] = mapped_column(String(64), default="", server_default="")
     file: Mapped[str | None] = mapped_column(String(1024), nullable=True)
     line: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # The one-line summary.
     description: Mapped[str] = mapped_column(Text)
+    evidence: Mapped[str] = mapped_column(Text, default="", server_default="")
+    requirement_ref: Mapped[str] = mapped_column(Text, default="", server_default="")
+    # The agent's reasoning.
     rationale: Mapped[str] = mapped_column(Text, default="")
     suggestion: Mapped[str] = mapped_column(Text, default="")
+    # Given when re-raising a finding the developer disputed.
+    new_evidence: Mapped[str] = mapped_column(Text, default="", server_default="")
     blocking: Mapped[bool] = mapped_column(Boolean)
+    status: Mapped[str] = mapped_column(String(16), default="open", server_default="open")
+    # The developer's answer: "fixed" / "disputed" and why.
+    response_status: Mapped[str | None] = mapped_column(String(16), nullable=True, default=None)
+    response: Mapped[str] = mapped_column(Text, default="", server_default="")
     resolved_in_sha: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

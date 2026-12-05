@@ -8,13 +8,24 @@ Anthropic's ``usage`` fields are disjoint: ``input_tokens`` excludes cache write
 ``output_tokens`` includes thinking tokens (thinking is billed as output). Cache writes are split
 by TTL when the response says so (``cache_creation.ephemeral_1h_input_tokens``); any remainder of
 ``cache_creation_input_tokens`` is priced as a 5-minute write.
+
+Prompt-length tiers (Claude Haiku 5.5: one rate card up to 100K prompt tokens, a dearer one above,
+per the claude-api skill's ``shared/models.md``): a price may carry ``above_tokens`` and the five
+``above_*`` rates. A call whose **prompt** (``input_tokens`` + cache writes + cache reads: every
+token of the request, the reading that puts more calls in the dearer tier) is larger than
+``above_tokens`` is priced entirely at the ``above_*`` rates. The dearer tier must not be cheaper
+in any field, so an upper bound of the prompt always gives an upper bound of the price
+(``ModelPrice.for_prompt``, used by the gateway's worst-case admission).
 """
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 PRICE_FIELDS = ("input", "output", "cache_write_5m", "cache_write_1h", "cache_read")
+# Optional prompt-length tier: ``above_tokens`` plus ``above_<field>`` for every price field.
+TIER_THRESHOLD_FIELD = "above_tokens"
+TIER_FIELDS = tuple(f"above_{f}" for f in PRICE_FIELDS)
 _MTOK = 1_000_000
 # No single request comes near this many tokens of one kind; a larger (or non-integer, negative)
 # count from the API is clamped and the usage marked ``suspect`` instead of overflowing a float
@@ -28,30 +39,65 @@ class UnknownModelPrice(KeyError):
 
 @dataclass(frozen=True)
 class ModelPrice:
-    """US dollars per million tokens."""
+    """US dollars per million tokens. ``above`` (with ``above_tokens``): the rates for a call whose
+    prompt is larger than ``above_tokens`` (see the module docstring)."""
 
     input: float
     output: float
     cache_write_5m: float
     cache_write_1h: float
     cache_read: float
+    above_tokens: int | None = None
+    above: "ModelPrice | None" = None
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> "ModelPrice":
-        missing = [f for f in PRICE_FIELDS if f not in data]
-        extra = [k for k in data if k not in PRICE_FIELDS]
+        tiered = any(k == TIER_THRESHOLD_FIELD or k in TIER_FIELDS for k in data)
+        allowed = PRICE_FIELDS + ((TIER_THRESHOLD_FIELD, *TIER_FIELDS) if tiered else ())
+        missing = [f for f in allowed if f not in data]
+        extra = [k for k in data if k not in allowed]
         if missing or extra:
-            raise ValueError(f"model price needs exactly {', '.join(PRICE_FIELDS)}")
-        values = {}
-        for f in PRICE_FIELDS:
-            v = data[f]
-            if isinstance(v, bool) or not isinstance(v, int | float) or not 0 <= float(v) <= 10_000:
-                raise ValueError(f"model price {f} must be a number between 0 and 10000")
-            values[f] = float(v)
-        return cls(**values)
+            raise ValueError(
+                f"model price needs exactly {', '.join(PRICE_FIELDS)} (and, for a prompt-length tier, "
+                f"{TIER_THRESHOLD_FIELD} with every above_<field>)"
+            )
+        base = cls._flat(data, "")
+        if not tiered:
+            return base
+        threshold = data[TIER_THRESHOLD_FIELD]
+        if isinstance(threshold, float) and threshold.is_integer():
+            threshold = int(threshold)  # a JSON env value typed dict[str, float] arrives as 100000.0
+        if isinstance(threshold, bool) or not isinstance(threshold, int) or not 1 <= threshold <= MAX_TOKENS_PER_FIELD:
+            raise ValueError(f"model price {TIER_THRESHOLD_FIELD} must be a whole number of tokens")
+        above = cls._flat(data, "above_")
+        if any(getattr(above, f) < getattr(base, f) for f in PRICE_FIELDS):
+            raise ValueError("model price above_<field> rates must not be lower than the base rates")
+        return replace(base, above_tokens=threshold, above=above)
+
+    @classmethod
+    def _flat(cls, data: Mapping[str, Any], prefix: str) -> "ModelPrice":
+        r = {f: _rate(data[prefix + f], prefix + f) for f in PRICE_FIELDS}
+        return cls(r["input"], r["output"], r["cache_write_5m"], r["cache_write_1h"], r["cache_read"])
 
     def as_dict(self) -> dict[str, float]:
-        return {f: getattr(self, f) for f in PRICE_FIELDS}
+        out: dict[str, float] = {f: getattr(self, f) for f in PRICE_FIELDS}
+        if self.above is not None and self.above_tokens is not None:
+            out[TIER_THRESHOLD_FIELD] = self.above_tokens
+            out.update({f"above_{f}": getattr(self.above, f) for f in PRICE_FIELDS})
+        return out
+
+    def for_prompt(self, prompt_tokens: int) -> "ModelPrice":
+        """The flat rates that apply to a call with this many prompt tokens (an upper bound of the
+        prompt gives an upper bound of the price: the dearer tier is never cheaper)."""
+        if self.above is not None and self.above_tokens is not None and prompt_tokens > self.above_tokens:
+            return self.above
+        return ModelPrice(self.input, self.output, self.cache_write_5m, self.cache_write_1h, self.cache_read)
+
+
+def _rate(v: object, name: str) -> float:
+    if isinstance(v, bool) or not isinstance(v, int | float) or not 0 <= float(v) <= 10_000:
+        raise ValueError(f"model price {name} must be a number between 0 and 10000")
+    return float(v)
 
 
 @dataclass(frozen=True)
@@ -119,7 +165,8 @@ def price_for(model: str, prices: Mapping[str, ModelPrice]) -> ModelPrice:
 
 
 def cost_usd(usage: TokenUsage, price: ModelPrice) -> float:
-    """Dollars for one call. Thinking is part of ``output_tokens``. Counts are clamped to
+    """Dollars for one call (at the tier its prompt length selects). Thinking is part of
+    ``output_tokens``. Counts are clamped to
     ``0..MAX_TOKENS_PER_FIELD`` so a bogus value can never raise (``OverflowError``)."""
 
     def n(v: int) -> int:
@@ -127,6 +174,7 @@ def cost_usd(usage: TokenUsage, price: ModelPrice) -> float:
 
     writes = n(usage.cache_creation_input_tokens)
     one_hour = min(n(usage.cache_creation_1h_input_tokens), writes)
+    price = price.for_prompt(n(usage.input_tokens) + writes + n(usage.cache_read_input_tokens))
     total = (
         n(usage.input_tokens) * price.input
         + n(usage.output_tokens) * price.output
