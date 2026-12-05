@@ -21,7 +21,7 @@ from odin.agents.claude_qa import REPORT_FILE
 from odin.agents.claude_review import REVIEW_REPORT_FILE
 from odin.config import Settings
 from odin.db.models import Approval, Finding
-from odin.domain.gates import ApprovalKind
+from odin.domain.gates import ApprovalKind, GateDecision
 from odin.domain.qa import InvalidAgentFile, ReviewReport, parse_report
 from odin.domain.states import TaskState
 from odin.orchestrator.qa import QA_OUTCOME_CHECKPOINT, QA_STARTED_CHECKPOINT
@@ -104,13 +104,13 @@ async def test_new_commit_after_both_approvals_makes_the_gate_refuse(sm: async_s
     await _seed_approval(sm, task_id, kind=ApprovalKind.REVIEW)
     async with sm() as s:
         task = await dev._load(s, task_id)
-        assert (await pr_gate(s, task)).allowed
+        assert (await pr_gate(s, task, head_sha=task.head_sha)).allowed
         task.head_sha = TIP2  # the developer pushed a fix
-        gate = await pr_gate(s, task)
+        gate = await pr_gate(s, task, head_sha=task.head_sha)
         assert not gate.allowed and len([r for r in gate.reasons if "stale" in r]) == 2
         task.head_sha = HEAD
         task.requirements_version = 3  # the issue was edited and re-validated
-        gate = await pr_gate(s, task)
+        gate = await pr_gate(s, task, head_sha=task.head_sha)
         assert not gate.allowed and len([r for r in gate.reasons if "predates" in r]) == 2
 
 
@@ -124,7 +124,7 @@ async def test_stale_review_approval_on_an_older_commit_never_approves(
     await _seed_approval(sm, task_id, kind=ApprovalKind.REVIEW, sha=HEAD)
     await _seed_approval(sm, task_id, sha=TIP2)
     async with sm() as s:
-        gate = await pr_gate(s, await dev._load(s, task_id))
+        gate = await _gate(s, task_id)
     assert not gate.allowed and any("review approval is stale" in r for r in gate.reasons)
 
 
@@ -179,7 +179,7 @@ async def test_review_round_does_not_touch_an_open_qa_finding(
     assert f1.status == "open"
     assert (await dev._state(sm, task_id)).state is TaskState.APPROVED
     async with sm() as s:
-        gate = await pr_gate(s, await dev._load(s, task_id))
+        gate = await _gate(s, task_id)
     assert not gate.allowed and any("blocking" in r for r in gate.reasons)
 
 
@@ -221,7 +221,7 @@ async def test_review_fix_then_qa_rejects_answers_both_sources_and_counts_rounds
     assert '"review-r1"' in second_fix and '"f1"' in second_fix
     assert {f.key: f.status for f in await rows(sm, Finding, task_id)} == {"review-r1": "resolved", "f1": "resolved"}
     async with sm() as s:
-        assert (await pr_gate(s, await dev._load(s, task_id))).allowed
+        assert (await _gate(s, task_id)).allowed
 
 
 async def test_limit_of_one_round_blocks_the_second_review_rejection(
@@ -316,3 +316,9 @@ async def test_approvals_rows_carry_the_requirements_version(
     await _review(sm, task_id, rig, settings)
     review = (await rows(sm, Approval, task_id))[-1]
     assert (review.kind, review.commit_sha, review.requirements_version) == (ApprovalKind.REVIEW, HEAD, 2)
+
+
+async def _gate(s: AsyncSession, task_id: int) -> GateDecision:
+    """The PR gate with the task's own head as the live head (the PR step reads it from GitHub)."""
+    task = await dev._load(s, task_id)
+    return await pr_gate(s, task, head_sha=task.head_sha)

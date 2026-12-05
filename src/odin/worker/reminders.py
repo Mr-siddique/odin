@@ -7,7 +7,8 @@ Per due task, in separate short transactions (none is open during the GitHub POS
 2. resolve the repository's GitHub client (``client_for``) and commit;
 3. re-check that the task is still waiting at this claim (a reply may have arrived) and render
    the body;
-4. POST the comment;
+4. look for the reminder on the issue (decision 28: Odin's own comment with this reminder's marker,
+   ``github.writes``); if it is there, it counts as posted; else POST the comment;
 5. record the ``Clarification`` and event.
 
 A failure in 2-3, or in 4 when it provably happened before GitHub could create the comment
@@ -17,7 +18,8 @@ exponential backoff, and after ``worker_max_attempts`` consecutive failures the 
 permanent (404, 403 non-rate-limit, 422, bad repo name) → the series stops; App-wide (401 at token
 exchange, configuration) → handed back after ``worker_app_pause_seconds`` and the tick returns
 ``pause_seconds`` so the process loop stops claiming. Any other POST failure (read timeout, 5xx,
-unreadable response, cancellation) may mean the comment exists: the reminder counts as sent.
+unreadable response, cancellation) may mean the comment exists: Odin lists the comments again; found
+= posted, else (or if that listing fails) the reminder counts as sent ("outcome unknown").
 """
 
 import asyncio
@@ -25,15 +27,15 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-import httpx
 import structlog
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from odin.db.models import Repository, TaskEvent
 from odin.domain.backoff import retry_delay_seconds
 from odin.failures import classify_failure, describe_error
-from odin.github.app_auth import GitHubAppAuthError
-from odin.github.client import GitHubGateway
+from odin.github.client import GitHubGateway, IssueComment
+from odin.github.writes import OwnComment, find_marked_comment, post_marker, sent_nothing, with_marker
+from odin.orchestrator.comments import comment_scope, own_comment
 from odin.orchestrator.reminders import (
     ReminderClaim,
     claim_reminder,
@@ -65,15 +67,7 @@ class _NotWanted(Exception):
     """The task left WAITING_FOR_CONTEXT (or the series restarted) after the claim."""
 
 
-def sent_nothing(exc: BaseException) -> bool:
-    """True if a failed ``create_issue_comment`` provably did not create the comment: the
-    connection was never established, the token could not be obtained (raised before the request
-    is sent), or GitHub answered 4xx (it rejected the request). Anything else is ambiguous."""
-    if isinstance(exc, httpx.ConnectError | httpx.ConnectTimeout | httpx.PoolTimeout | GitHubAppAuthError):
-        return True
-    if isinstance(exc, httpx.HTTPStatusError):
-        return 400 <= exc.response.status_code < 500
-    return False
+__all__ = ["ReminderTickResult", "run_reminders"]
 
 
 async def run_reminders(
@@ -111,6 +105,7 @@ async def _deliver(
     sessionmaker: async_sessionmaker[AsyncSession], deps: WorkerDeps, claim: ReminderClaim, now: datetime
 ) -> tuple[int, float | None]:
     """Post one claimed reminder. Returns (posted count, pause seconds or None)."""
+    own = own_comment(deps.settings)
     try:
         github = await _resolve(sessionmaker, deps, claim)
         async with sessionmaker() as session:
@@ -118,8 +113,12 @@ async def _deliver(
             if task is None:
                 raise _NotWanted
             body = await render_reminder_for(session, task, claim)
+            scope = await comment_scope(session, task.id, deps.settings.comment_lookup_margin_seconds)
+            marker = post_marker(task.id, scope.scope, f"reminder-{claim.n}")
+            body = with_marker(body, marker)
             full_name, issue_number = task.repository.full_name, task.issue_number
             await session.commit()
+        existing = await find_marked_comment(github, full_name, issue_number, marker, own=own, since=scope.since)
     except _NotWanted:
         log.info("worker.reminder_not_wanted", task_id=claim.task_id, n=claim.n)
         return 0, None
@@ -130,13 +129,21 @@ async def _deliver(
     except Exception as exc:
         return 0, await _failed(sessionmaker, deps, claim, exc, now)
 
-    try:
-        comment_id = await github.create_issue_comment(full_name, issue_number, body)
-    except Exception as exc:
-        if sent_nothing(exc):
-            return 0, await _failed(sessionmaker, deps, claim, exc, now)
-        await _outcome_unknown(sessionmaker, claim, exc, now)
-        return 0, None
+    if existing is not None:
+        # An earlier attempt posted it (its outcome was unknown, or its audit row was lost).
+        log.info("worker.reminder_exists", task_id=claim.task_id, n=claim.n, comment_id=existing.id)
+        comment_id = existing.id
+    else:
+        try:
+            comment_id = await github.create_issue_comment(full_name, issue_number, body)
+        except Exception as exc:
+            if sent_nothing(exc):
+                return 0, await _failed(sessionmaker, deps, claim, exc, now)
+            found = await _look_again(github, full_name, issue_number, marker, own, scope.since, claim)
+            if found is None:
+                await _outcome_unknown(sessionmaker, claim, exc, now)
+                return 0, None
+            comment_id = found.id
     # A CancelledError during the POST propagates with the claim consumed: it may have been sent.
 
     log.info("worker.reminder_posted", task_id=claim.task_id, n=claim.n, comment_id=comment_id)
@@ -149,6 +156,18 @@ async def _deliver(
         # audit row is missing.
         log.exception("worker.reminder_record_failed", task_id=claim.task_id, comment_id=comment_id)
     return 1, None
+
+
+async def _look_again(
+    github: GitHubGateway, full_name: str, issue_number: int, marker: str, own: OwnComment, since: datetime | None,
+    claim: ReminderClaim,
+) -> IssueComment | None:  # fmt: skip
+    """After an ambiguous POST failure: did GitHub create the comment? None if not found or unknown."""
+    try:
+        return await find_marked_comment(github, full_name, issue_number, marker, own=own, since=since)
+    except Exception:
+        log.warning("worker.reminder_lookup_failed", task_id=claim.task_id, n=claim.n, exc_info=True)
+        return None
 
 
 async def _resolve(

@@ -57,10 +57,23 @@ def event_cost(payload: Mapping[str, Any], prices: Mapping[str, ModelPrice]) -> 
 async def task_spend(session: AsyncSession, task_id: int, prices: Mapping[str, ModelPrice]) -> float:
     """Dollars spent on ``task_id`` so far: the sum of its ``agent.usage`` events (every agent and
     every run of the task, including runs whose other writes rolled back)."""
+    return sum((await spend_by_role(session, task_id, prices)).values())
+
+
+async def spend_by_role(session: AsyncSession, task_id: int, prices: Mapping[str, ModelPrice]) -> dict[str, float]:
+    """``task_spend`` per agent role (``agent.usage`` ``role``: ``context_validator``, ``developer``,
+    ``qa``, ``reviewer``; ``unknown`` if missing), in first-seen order."""
     rows = await session.execute(
-        select(TaskEvent.payload).where(TaskEvent.task_id == task_id, TaskEvent.kind == USAGE_EVENT)
+        select(TaskEvent.payload)
+        .where(TaskEvent.task_id == task_id, TaskEvent.kind == USAGE_EVENT)
+        .order_by(TaskEvent.id)
     )
-    return sum(event_cost(payload or {}, prices) for payload in rows.scalars())
+    spend: dict[str, float] = {}
+    for payload in rows.scalars():
+        role = (payload or {}).get("role")
+        key = role if isinstance(role, str) and role else "unknown"
+        spend[key] = spend.get(key, 0.0) + event_cost(payload or {}, prices)
+    return spend
 
 
 def budget_for(settings: Settings, repository: Repository) -> float:

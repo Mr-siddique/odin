@@ -46,7 +46,7 @@ from odin.orchestrator.context import (
 )
 from odin.worker import Outcome, WorkerDeps, claim_next, classify_failure, default_steps, describe_error, run_claimed
 from odin.worker.cli import serve, worker_steps
-from tests.conftest import FakeGitHub
+from tests.conftest import FakeGitHub, strip_post_marker
 from tests.test_intake_and_context import ScriptedValidator
 
 KEY = "sk-ant-api03-" + "x" * 40
@@ -418,7 +418,7 @@ async def test_posted_questions_are_capped_and_cannot_mention_or_break_the_comme
 
     [posted] = gh.posted
     assert posted.count(CLARIFICATION_MARKER) == 1 and posted.startswith(CLARIFICATION_MARKER)
-    assert "<!--" not in posted.split("\n", 1)[1] and "<img" not in posted
+    assert "<!--" not in strip_post_marker(posted).split("\n", 1)[1] and "<img" not in posted
     for name in ("alice", "bob", "acme/core"):
         assert f"@{name}" not in posted and f"@{ZWJ}{name}" in posted
     assert "&#64;" not in posted.replace("&amp;#64;", "")

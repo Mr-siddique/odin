@@ -22,6 +22,7 @@ from odin.orchestrator.develop import OUTCOME_CHECKPOINT, run_development
 from odin.sandbox.push import PushError
 from odin.services.checkpoints import Checkpoint
 from odin.worker import Outcome, claim_next, default_steps, run_claimed
+from tests.conftest import strip_post_marker
 from tests.test_developer import (
     FakeInstaller,
     FakePublisher,
@@ -275,7 +276,9 @@ async def test_qa22_custom_failed_template_spend_and_one_clarification(
     task_id = await _seed(sm)
     assert (await _claim_and_run(sm, settings, rig)).outcome is Outcome.SUCCEEDED
     (body,) = rig.github.posted
-    assert body.endswith("X the developer agent (Claude Code) ended with an error | 0.25/1.00 | `agent`")
+    assert strip_post_marker(body).endswith(
+        "X the developer agent (Claude Code) ended with an error | 0.25/1.00 | `agent`"
+    )
     clar = await dev._clarifications(sm, task_id)
     assert [c.kind for c in clar] == ["developer_failed"]
     assert [e.payload["seq"] for e in await _events(sm, task_id, "agent.usage")] == [1]  # spend recorded once

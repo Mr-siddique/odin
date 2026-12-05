@@ -18,14 +18,22 @@ from odin.db.models import Clarification, Task, utcnow
 from odin.domain.agent_docs import DEFAULT_COMMENT_TEMPLATE, ready_docs, render_comment_template
 from odin.domain.budget import budget_exhausted, render_budget_comment
 from odin.domain.developer import render_edit_relabel
+from odin.domain.pr import stale_pr_note
 from odin.domain.states import TaskState
 from odin.domain.trust import is_trusted_commenter
 from odin.github.client import GitHubGateway, IssueSnapshot, RepoFile
-from odin.orchestrator.comments import CLARIFICATION_MARKER, comment_link, is_odin_identity
+from odin.github.writes import Posted, close_own_pull_request
+from odin.orchestrator.comments import (
+    CLARIFICATION_MARKER,
+    comment_link,
+    is_odin_identity,
+    own_pull,
+    post_and_record,
+)
 from odin.orchestrator.reminders import schedule_reminders
 from odin.sandbox.clone import branch_for_issue
 from odin.services.budget import budget_for, task_spend
-from odin.services.tasks import current_trigger, ensure_not_superseded, record_event, transition
+from odin.services.tasks import current_trigger, record_event, transition
 
 log = structlog.get_logger()
 
@@ -52,6 +60,10 @@ _MENTION = re.compile(r"@(?=[A-Za-z0-9_-])")
 # the number. Commit SHAs are not neutralised (they only link, they notify no one).
 _ISSUE_REF = re.compile(r"#(?=[0-9])")
 _GH_REF = re.compile(r"\b(GH-)(?=[0-9])", re.IGNORECASE)
+# GitHub autolinks ``scheme://...`` and ``www....`` (and honours closing keywords with a full issue
+# URL): a zero-width joiner after the scheme's colon and inside ``www.`` keeps them plain text.
+_URL_SCHEME = re.compile(r"\b([a-z][a-z0-9+.-]*:)(?=//)", re.IGNORECASE)
+_WWW = re.compile(r"\b(www)(?=\.)", re.IGNORECASE)
 ZWJ = "\u200d"
 
 
@@ -76,13 +88,16 @@ def _escape(text: str) -> str:
     backslash-escaped: no markdown links or images (without the first step, ``\\[`` from the model
     would become ``\\\\[``, an escaped backslash followed by a live ``[``). @mentions get a
     zero-width joiner (inserted here, after ``_plain`` stripped every other invisible character), and
-    so do issue/PR cross-references (``#12``, ``owner/repo#12``, ``GH-12``). Deterministic, so
-    ``questions_hash`` is stable. Bare URLs are still autolinked by GitHub.
+    so do issue/PR cross-references (``#12``, ``owner/repo#12``, ``GH-12``) and URLs (after the
+    scheme's colon, ``https:`` + ZWJ + ``//``, and inside ``www.``), so no link is live: not even a
+    full issue URL after a closing keyword. Deterministic, so ``questions_hash`` is stable.
     """
     text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     text = text.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
     text = _ISSUE_REF.sub("#" + ZWJ, text)
     text = _GH_REF.sub(lambda m: m.group(1) + ZWJ, text)
+    text = _URL_SCHEME.sub(lambda m: m.group(1) + ZWJ, text)
+    text = _WWW.sub(lambda m: m.group(1) + ZWJ, text)
     return _MENTION.sub("@" + ZWJ, text)
 
 
@@ -237,6 +252,10 @@ async def run_context_validation(
     ``odin/issue-<n>`` if that branch exists on GitHub (read here: a run superseded by the edit
     still pushed its work, but its step could not record it), and the task records its head.
 
+    ADR-0020 backstop: first of all (GitHub only), Odin's own open PR from ``odin/issue-<n>`` is
+    closed (an open Odin PR exists only while its task is PR_CREATED); ``pr.closed_stale`` is
+    recorded and the step's comment, if any, says so.
+
     ``spent_usd`` is the task's spend so far (the worker reads it before the step, ADR-0016); None
     = query it here. A task whose budget is used up gets a comment and goes to BLOCKED without a
     Claude call.
@@ -259,6 +278,27 @@ async def run_context_validation(
     claimed_version = task.version
     agent_docs_event: dict[str, object] | None = None
 
+    # ADR-0020 invariant: an open Odin PR exists only while its task is PR_CREATED. A task back in
+    # validation (an edit, or a re-label after BLOCKED) may have left one open (the PR step was
+    # superseded or failed after GitHub created it): close it before anything else, so commits the
+    # developer pushes next never show up in a ready-for-review PR. GitHub only; recorded below.
+    stale = await close_own_pull_request(
+        github, task.repository.full_name, head=branch_for_issue(task.issue_number),
+        base=task.repository.default_branch, own=own_pull(settings),
+    )  # fmt: skip
+    note = stale_pr_note(stale.number) if stale is not None else ""
+
+    def record_stale() -> None:
+        if stale is not None:
+            record_event(session, task, "pr.closed_stale", {"number": stale.number, "url": stale.url,
+                                                            "head_sha": stale.head_sha})  # fmt: skip
+
+    async def post(body: str, kind: str, q_hash: str | None = None) -> Posted:
+        posted = await post_and_record(session, task, github, settings, claimed_version, body + note, kind,
+                                       purpose=f"{kind}-r{task.context_revision}", questions_hash=q_hash)  # fmt: skip
+        record_stale()
+        return posted
+
     # Agent-readiness gate (product decision 14, ADR-0015): zero tokens, so before the validator.
     # Runs on every evaluation (re-trigger, reply, edit): a guide deleted later is caught too.
     if settings.agent_docs_required:
@@ -268,10 +308,9 @@ async def run_context_validation(
         ready = ready_docs(found, settings.agent_docs_min_bytes)
         if not ready:
             body = render_not_agent_ready(settings, task.repository.trigger_label)
-            await ensure_not_superseded(session, task.id, claimed_version)
-            comment_id = await github.create_issue_comment(task.repository.full_name, task.issue_number, body)
             # History only: reminders and repeat detection read kind == "question" rows.
-            session.add(Clarification(task_id=task.id, kind="not_agent_ready", github_comment_id=comment_id, body=body))
+            posted = await post(body, "not_agent_ready")
+            comment_id = posted.comment_id
             record_event(
                 session,
                 task,
@@ -292,10 +331,8 @@ async def run_context_validation(
     budget = budget_for(settings, task.repository)
     if budget_exhausted(budget, spent_usd):
         body = render_budget_exhausted(settings, task.repository.trigger_label, spent_usd=spent_usd, budget_usd=budget)
-        await ensure_not_superseded(session, task.id, claimed_version)
-        comment_id = await github.create_issue_comment(task.repository.full_name, task.issue_number, body)
         # History only: reminders and repeat detection read kind == "question" rows.
-        session.add(Clarification(task_id=task.id, kind="budget_exhausted", github_comment_id=comment_id, body=body))
+        comment_id = (await post(body, "budget_exhausted")).comment_id
         record_event(
             session,
             task,
@@ -314,10 +351,8 @@ async def run_context_validation(
     if verdict.issue_type == "unsupported":
         # Tell the human why and how to retry (product decision 11). Same pre-post check as below.
         body = render_unsupported(unsupported_reason_for(verdict), task.repository.trigger_label)
-        await ensure_not_superseded(session, task.id, claimed_version)
-        comment_id = await github.create_issue_comment(task.repository.full_name, task.issue_number, body)
         # Recorded for history only: reminders and repeat detection read kind == "question" rows.
-        session.add(Clarification(task_id=task.id, kind="unsupported", github_comment_id=comment_id, body=body))
+        comment_id = (await post(body, "unsupported")).comment_id
         record_event(session, task, "context.unsupported_posted", {"comment_id": comment_id})
         await transition(session, task, TaskState.BLOCKED, "issue type unsupported by Odin MVP")
         return
@@ -333,9 +368,7 @@ async def run_context_validation(
                 branch_span=code_span(branch) if head else None,
                 label=code_span(task.repository.trigger_label),
             )
-            await ensure_not_superseded(session, task.id, claimed_version)
-            comment_id = await github.create_issue_comment(task.repository.full_name, task.issue_number, body)
-            session.add(Clarification(task_id=task.id, kind="edit_relabel", github_comment_id=comment_id, body=body))
+            comment_id = (await post(body, "edit_relabel")).comment_id
             record_event(session, task, "context.edit_relabel_posted", {"comment_id": comment_id, "head_sha": head})
             if head:
                 # Review 22 M2: the superseded run's push is recorded here (its own step could not).
@@ -344,6 +377,7 @@ async def run_context_validation(
             await transition(session, task, TaskState.BLOCKED, "issue edited: waiting for the label to continue")
             return
         _accept_requirements(session, task, verdict)
+        record_stale()
         await transition(session, task, TaskState.READY_TO_START, "context sufficient")
         return
 
@@ -382,11 +416,7 @@ async def run_context_validation(
 
     # The validator call can take minutes; a trusted reply or edit may have landed meanwhile.
     # A posted comment cannot be rolled back, so drop a stale result here (G4/G8).
-    await ensure_not_superseded(session, task.id, claimed_version)
-    comment_id = await github.create_issue_comment(task.repository.full_name, task.issue_number, body)
-    session.add(
-        Clarification(task_id=task.id, kind=kind, github_comment_id=comment_id, body=body, questions_hash=stored_hash)
-    )
+    comment_id = (await post(body, kind, stored_hash)).comment_id
     record_event(session, task, f"context.{kind}_posted", {"comment_id": comment_id})
 
     await transition(session, task, TaskState.WAITING_FOR_CONTEXT, "clarification requested")

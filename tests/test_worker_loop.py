@@ -141,6 +141,7 @@ def test_step_registry_excludes_validating_context_without_validator(settings: S
         "FIXING",
         "QA_IN_PROGRESS",
         "REVIEW_IN_PROGRESS",
+        "APPROVED",
     ]
 
     with_validator = worker_steps(
@@ -343,6 +344,9 @@ async def test_loop_runs_reminder_job_with_no_steps_registered(
     posted: list[str] = []
 
     class Gh:
+        async def list_issue_comments(self, repo_full_name: str, number: int, *, since: Any = None) -> list[Any]:
+            return []
+
         async def create_issue_comment(self, repo_full_name: str, number: int, body: str) -> int:
             posted.append(body)
             return 1

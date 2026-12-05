@@ -3,7 +3,7 @@ tests can use a fake and the transport (REST, GraphQL, App auth) can change free
 
 from collections.abc import AsyncGenerator, Iterable, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Protocol
 from urllib.parse import quote
 
@@ -25,6 +25,21 @@ class IssueComment:
     # GitHub's relationship of the author to the repo: OWNER, MEMBER, COLLABORATOR, CONTRIBUTOR, NONE, ...
     author_association: str = "NONE"
     # ``performed_via_github_app.id``: set when a GitHub App (possibly Odin itself) posted it.
+    via_app_id: int | None = None
+
+
+@dataclass(frozen=True)
+class PullRequest:
+    """An open pull request as Odin needs it (ADR-0020). ``url`` is the PR's web page."""
+
+    number: int
+    url: str
+    head_sha: str
+    head_ref: str
+    # Who opened it (``user.login``) and, when GitHub says so, via which App: Odin adopts or closes
+    # only its own PRs (``orchestrator.comments.own_pull``). Pull request JSON normally carries no
+    # ``performed_via_github_app``, so in practice the bot login (``ODIN_GITHUB_BOT_LOGIN``) decides.
+    author: str = ""
     via_app_id: int | None = None
 
 
@@ -100,6 +115,38 @@ def _app_id(obj: dict[str, Any]) -> int | None:
     return app_id if isinstance(app_id, int) and not isinstance(app_id, bool) else None
 
 
+def _comment(c: dict[str, Any]) -> IssueComment:
+    return IssueComment(
+        id=c["id"],
+        author=c["user"]["login"],
+        author_is_bot=c["user"].get("type") == "Bot",
+        body=c.get("body") or "",
+        created_at=datetime.fromisoformat(c["created_at"].replace("Z", "+00:00")),
+        author_association=c.get("author_association", "NONE"),
+        via_app_id=_app_id(c),
+    )
+
+
+def since_param(since: datetime) -> str:
+    """GitHub's ``since`` timestamp: ``YYYY-MM-DDTHH:MM:SSZ`` in UTC (a naive value is taken as UTC)."""
+    aware = since if since.tzinfo is not None else since.replace(tzinfo=UTC)
+    return aware.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _pull_request(data: Any) -> PullRequest:
+    """GitHub's pull request JSON as a ``PullRequest``; ``ValueError`` if it is not one."""
+    head = data.get("head") if isinstance(data, dict) else None
+    number, url = (data.get("number"), data.get("html_url")) if isinstance(data, dict) else (None, None)
+    sha, ref = (head.get("sha"), head.get("ref")) if isinstance(head, dict) else (None, None)
+    if not (isinstance(number, int) and not isinstance(number, bool) and isinstance(url, str)
+            and isinstance(sha, str) and isinstance(ref, str)):  # fmt: skip
+        raise ValueError("unreadable pull request in GitHub's response")
+    user = data.get("user")
+    login = user.get("login") if isinstance(user, dict) else None
+    return PullRequest(number=number, url=url, head_sha=sha, head_ref=ref,
+                       author=login if isinstance(login, str) else "", via_app_id=_app_id(data))  # fmt: skip
+
+
 def _effective_port(url: httpx.URL) -> int | None:
     return url.port if url.port is not None else {"https": 443, "http": 80}.get(url.scheme)
 
@@ -126,6 +173,29 @@ class GitHubGateway(Protocol):
 
     async def branch_head(self, repo_full_name: str, branch: str) -> str | None:
         """The commit ``refs/heads/<branch>`` points at, or None if the branch does not exist."""
+        ...
+
+    async def list_issue_comments(
+        self, repo_full_name: str, number: int, *, since: datetime | None = None
+    ) -> list[IssueComment]:
+        """The issue's comments (all pages), only those updated at or after ``since`` when given
+        (decision 28: look before posting)."""
+        ...
+
+    async def find_open_pull_request(self, repo_full_name: str, *, head: str, base: str) -> PullRequest | None:
+        """The open pull request from branch ``head`` of this repository into ``base``, if any."""
+        ...
+
+    async def create_pull_request(
+        self, repo_full_name: str, *, head: str, base: str, title: str, body: str
+    ) -> PullRequest:
+        """Open a pull request from ``head`` into ``base``, ready for review (decision 29, never a
+        draft). Call only through ``github.writes.open_pull_request`` (G2, ADR-0020)."""
+        ...
+
+    async def close_pull_request(self, repo_full_name: str, number: int) -> None:
+        """Close (never merge) pull request ``number``: an Odin PR whose task left PR_CREATED's
+        invariant (ADR-0020). Closing a closed PR is harmless."""
         ...
 
 
@@ -227,10 +297,10 @@ class GitHubClient:
         resp.raise_for_status()
         return resp
 
-    async def _paginate(self, url: str) -> list[dict[str, Any]]:
+    async def _paginate(self, url: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
         next_url: str | None = url
-        params: dict[str, Any] | None = {"per_page": 100}
+        params = {"per_page": 100} | (params or {})
         while next_url:
             resp = await self._request("GET", next_url, params=params)
             items.extend(resp.json())
@@ -250,19 +320,41 @@ class GitHubClient:
             author=issue["user"]["login"],
             labels=[lbl["name"] for lbl in issue.get("labels", [])],
             url=issue["html_url"],
-            comments=[
-                IssueComment(
-                    id=c["id"],
-                    author=c["user"]["login"],
-                    author_is_bot=c["user"].get("type") == "Bot",
-                    body=c.get("body") or "",
-                    created_at=datetime.fromisoformat(c["created_at"].replace("Z", "+00:00")),
-                    author_association=c.get("author_association", "NONE"),
-                    via_app_id=_app_id(c),
-                )
-                for c in raw_comments
-            ],
+            comments=[_comment(c) for c in raw_comments],
         )
+
+    async def list_issue_comments(
+        self, repo_full_name: str, number: int, *, since: datetime | None = None
+    ) -> list[IssueComment]:
+        """``GET /repos/{repo}/issues/{n}/comments`` (every page; ``since`` = updated at or after,
+        ISO 8601)."""
+        params = {"since": since_param(since)} if since is not None else None
+        return [_comment(c) for c in await self._paginate(f"/repos/{repo_full_name}/issues/{number}/comments", params)]
+
+    async def find_open_pull_request(self, repo_full_name: str, *, head: str, base: str) -> PullRequest | None:
+        """``GET /repos/{repo}/pulls?state=open&head=<owner>:<head>&base=<base>`` (a branch of this
+        repository: Odin never uses forks, decision 21)."""
+        owner = repo_full_name.split("/", 1)[0]
+        pulls = await self._paginate(
+            f"/repos/{repo_full_name}/pulls", {"state": "open", "head": f"{owner}:{head}", "base": base}
+        )
+        found = [p for p in map(_pull_request, pulls) if p.head_ref == head]
+        return min(found, key=lambda p: p.number) if found else None
+
+    async def create_pull_request(
+        self, repo_full_name: str, *, head: str, base: str, title: str, body: str
+    ) -> PullRequest:
+        """``POST /repos/{repo}/pulls`` with ``draft: false`` (decision 29). An unreadable 2xx
+        response raises ``ValueError`` (the PR may exist: the caller looks it up)."""
+        resp = await self._request(
+            "POST", f"/repos/{repo_full_name}/pulls",
+            json={"title": title, "head": head, "base": base, "body": body, "draft": False},
+        )  # fmt: skip
+        return _pull_request(resp.json())
+
+    async def close_pull_request(self, repo_full_name: str, number: int) -> None:
+        """``PATCH /repos/{repo}/pulls/{n}`` with ``state: closed``."""
+        await self._request("PATCH", f"/repos/{repo_full_name}/pulls/{number}", json={"state": "closed"})
 
     async def create_issue_comment(self, repo_full_name: str, number: int, body: str) -> int:
         resp = await self._request("POST", f"/repos/{repo_full_name}/issues/{number}/comments", json={"body": body})

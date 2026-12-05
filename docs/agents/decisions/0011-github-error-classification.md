@@ -22,3 +22,4 @@ The worker must decide, for every failed GitHub call, whether to retry later or 
 ## Consequences
 - App-wide failures (a 401 from the exchange or lookup, or config errors) must be handled by the worker as an alert, not as per-task BLOCKED (see memory.md).
 - `GitHubClient` still raises `httpx.HTTPStatusError`; callers classify it.
+- Chunk 9 (ADR-0020): `github.writes.sent_nothing` decides whether a failed write provably did not happen (connect errors, auth errors, 4xx). Anything else is ambiguous, and Odin looks before posting again: comments carry a marker and the issue's comments are listed; PR creation looks for the open PR. It moved from `worker.reminders`, which re-exports it.

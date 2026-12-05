@@ -85,7 +85,7 @@ from odin.agents.claude_code import (
 )
 from odin.agents.claude_qa import remove_file_command
 from odin.config import Settings
-from odin.db.models import Clarification, Task
+from odin.db.models import Task
 from odin.domain.agent_docs import ready_docs
 from odin.domain.developer import (
     LIMIT_ENDS,
@@ -102,7 +102,7 @@ from odin.domain.states import TaskState
 from odin.failures import classify_failure
 from odin.github.client import GitHubGateway
 from odin.orchestrator.agent_run import cleanup_workspace, gateway_events, read_stream, report_gateway_usage
-from odin.orchestrator.comments import CLARIFICATION_MARKER
+from odin.orchestrator.comments import CLARIFICATION_MARKER, post_and_record
 from odin.orchestrator.context import code_span, trusted_view
 from odin.redaction import printable, redact_secrets
 from odin.sandbox.clone import CloneSource, branch_for_issue, github_clone_source
@@ -488,11 +488,9 @@ async def _finish(
         body = f"{CLARIFICATION_MARKER}\n" + render_push_rejected(
             settings.push_rejected_comment_template(), kind=kind, label=label
         )
-        await ensure_not_superseded(session, task.id, claimed_version)
-        comment_id = await github.create_issue_comment(repo.full_name, task.issue_number, body)
-        session.add(
-            Clarification(task_id=task.id, kind="developer_push_rejected", github_comment_id=comment_id, body=body)
-        )
+        comment_id = (
+            await post_and_record(session, task, github, settings, claimed_version, body, "developer_push_rejected")
+        ).comment_id
         record_event(session, task, "developer.push_rejected", dict(payload) | {"comment_id": comment_id})
         await transition(session, task, TaskState.BLOCKED, f"push rejected by GitHub ({kind})")
         return
@@ -506,9 +504,9 @@ async def _finish(
         text = render_failed(settings.failed_comment_template(), failure=why, spent_usd=outcome.spent_usd,
                              budget_usd=outcome.budget_usd, progress=progress, label=label)  # fmt: skip
         body = f"{CLARIFICATION_MARKER}\n{text}"
-        await ensure_not_superseded(session, task.id, claimed_version)
-        comment_id = await github.create_issue_comment(repo.full_name, task.issue_number, body)
-        session.add(Clarification(task_id=task.id, kind="developer_failed", github_comment_id=comment_id, body=body))
+        comment_id = (
+            await post_and_record(session, task, github, settings, claimed_version, body, "developer_failed")
+        ).comment_id
         _record_branch(task, pushed)
         record_event(session, task, "developer.failed", dict(payload) | {"comment_id": comment_id, "failure": why})
         await transition(session, task, TaskState.BLOCKED, f"developer failed: {why}")
@@ -533,11 +531,9 @@ async def _finish(
         # Nothing to review (``new_commits`` 0 is defensive: the export and the publisher's
         # ancestry check make it at least 1 whenever there is a push).
         body = f"{CLARIFICATION_MARKER}\n" + render_no_changes(settings.no_changes_comment_template(), label=label)
-        await ensure_not_superseded(session, task.id, claimed_version)
-        comment_id = await github.create_issue_comment(repo.full_name, task.issue_number, body)
-        session.add(
-            Clarification(task_id=task.id, kind="developer_no_changes", github_comment_id=comment_id, body=body)
-        )
+        comment_id = (
+            await post_and_record(session, task, github, settings, claimed_version, body, "developer_no_changes")
+        ).comment_id
         record_event(session, task, "developer.no_changes", dict(payload) | {"comment_id": comment_id})
         await transition(session, task, TaskState.BLOCKED, "developer made no changes")
         return
@@ -578,9 +574,9 @@ async def _stop(
         label=code_span(repo.trigger_label),
     )
     body = f"{CLARIFICATION_MARKER}\n{text}"
-    await ensure_not_superseded(session, task.id, claimed_version)
-    comment_id = await github.create_issue_comment(repo.full_name, task.issue_number, body)
-    session.add(Clarification(task_id=task.id, kind=f"developer_{end.value}", github_comment_id=comment_id, body=body))
+    comment_id = (
+        await post_and_record(session, task, github, settings, claimed_version, body, f"developer_{end.value}")
+    ).comment_id
     _record_branch(task, pushed)
     record_event(session, task, "developer.stopped", dict(payload) | {"comment_id": comment_id, "end": end.value})
     await transition(session, task, TaskState.BLOCKED, f"developer stopped: {reason}")

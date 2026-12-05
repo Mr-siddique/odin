@@ -21,7 +21,7 @@ from odin.orchestrator.comments import CLARIFICATION_MARKER
 from odin.orchestrator.context import render_not_agent_ready, run_context_validation
 from odin.services.tasks import TaskSuperseded
 from odin.worker import WorkerDeps, classify_failure, run_reminders
-from tests.conftest import FakeGitHub, comment_payload, issue_payload, send_webhook
+from tests.conftest import FakeGitHub, comment_payload, issue_payload, send_webhook, strip_post_marker
 from tests.test_intake_and_context import INSUFFICIENT, SUFFICIENT, ScriptedValidator
 
 
@@ -55,7 +55,7 @@ async def _labeled_and_validate(
 
 def _visible(body: str) -> str:
     assert body.startswith(CLARIFICATION_MARKER + "\n")
-    return body.removeprefix(CLARIFICATION_MARKER + "\n")
+    return strip_post_marker(body).removeprefix(CLARIFICATION_MARKER + "\n")
 
 
 # --- the gate in run_context_validation -----------------------------------------------------------

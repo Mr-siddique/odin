@@ -683,6 +683,8 @@ class FakeGitHubHttp:
             )
         if method == "GET" and path == "/repos/acme/shop/issues/7/comments":
             return httpx.Response(200, json=[])
+        if method == "GET" and path == "/repos/acme/shop/pulls":  # the stale-PR backstop (ADR-0020)
+            return httpx.Response(200, json=[])
         if method == "GET" and path == "/repos/acme/shop/contents":  # agent-readiness gate (ADR-0015)
             return httpx.Response(200, json=[{"name": "AGENTS.md", "path": "AGENTS.md", "type": "file", "size": 900}])
         if method == "POST" and path == "/repos/acme/shop/issues/7/comments":

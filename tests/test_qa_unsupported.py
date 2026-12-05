@@ -1,8 +1,11 @@
 """QA probe of product decision 11: the one-line comment Odin posts for an ``unsupported`` issue.
 
-Strict xfails are real defects found by QA and left for the developer (QA does not fix product
-code). Passing tests pin behaviour QA probed and found sound.
+Strict xfails were real defects found by QA and left for the developer (QA does not fix product
+code); F3 (a duplicate after an ambiguous POST failure) is fixed by decision 28 and is now a plain
+test. Passing tests pin behaviour QA probed and found sound.
 """
+
+from typing import Any
 
 import httpx
 import pytest
@@ -20,7 +23,7 @@ from odin.github.client import IssueSnapshot
 from odin.orchestrator.comments import CLARIFICATION_MARKER
 from odin.orchestrator.context import render_unsupported, run_context_validation, unsupported_reason_for
 from odin.worker import classify_failure
-from tests.conftest import FakeGitHub, comment_payload, issue_payload, send_webhook
+from tests.conftest import FakeGitHub, comment_payload, issue_payload, send_webhook, strip_post_marker
 
 
 class ScriptedValidator:
@@ -39,7 +42,7 @@ def _unsupported(reason: str = "it looks like a question rather than a code chan
 
 def _visible(body: str) -> str:
     assert body.startswith(CLARIFICATION_MARKER + "\n")
-    return body.removeprefix(CLARIFICATION_MARKER + "\n")
+    return strip_post_marker(body).removeprefix(CLARIFICATION_MARKER + "\n")
 
 
 async def _task(session: AsyncSession) -> Task:
@@ -79,45 +82,66 @@ def test_label_with_backtick_is_shown_verbatim(label: str) -> None:
     assert f"`` {label} ``" in visible or f"``{label}``" in visible, visible
 
 
-# --- F3: ambiguous POST failure -> duplicate comment on retry -------------------------------------
+# --- F3: ambiguous POST failure -> duplicate comment on retry (fixed by decision 28) ---------------
 
 
 class TimesOutAfterPosting(FakeGitHub):
-    """GitHub created the comment, but the response was lost (read timeout)."""
+    """GitHub created the comment, but the response was lost (read timeout). ``lagging``: the next
+    listing does not show it yet either."""
 
-    def __init__(self) -> None:
+    def __init__(self, lagging: bool = False) -> None:
         super().__init__()
         self.fail_next = True
+        self.lagging = lagging
+        self.hide_once = False
 
     async def create_issue_comment(self, repo_full_name: str, number: int, body: str) -> int:
         comment_id = await super().create_issue_comment(repo_full_name, number, body)
         if self.fail_next:
             self.fail_next = False
+            self.hide_once = self.lagging
             raise httpx.ReadTimeout("timed out reading the response")
         return comment_id
 
+    async def list_issue_comments(self, repo_full_name: str, number: int, *, since: Any = None) -> list[Any]:
+        if self.hide_once:
+            self.hide_once = False
+            return []
+        return await super().list_issue_comments(repo_full_name, number, since=since)
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="F3: a read timeout after GitHub created the comment is classified transient; the step rolls "
-    "back (no Clarification row) and the retry posts the unsupported comment again (G4). Same pattern "
-    "as the questions path; the reminder job already handles 'outcome unknown'",
-)
+
 async def test_ambiguous_post_failure_does_not_duplicate(
     client: AsyncClient, session: AsyncSession, repo: Repository, settings: Settings
 ) -> None:
+    """Decision 28: after the ambiguous failure Odin lists the comments, finds its own marked one and
+    goes on with it (one comment, its id recorded)."""
     await send_webhook(client, "issues", issue_payload("labeled"), "d1")
     gh = TimesOutAfterPosting()
+    await _validate(session, gh, ScriptedValidator(_unsupported()), settings)
+    assert (await _task(session)).state is TaskState.BLOCKED
+    assert len(gh.posted) == 1, gh.posted
+    clar = (await session.execute(select(Clarification))).scalar_one()
+    assert clar.github_comment_id == 1001
+
+
+async def test_ambiguous_post_failure_not_yet_listed_is_found_by_the_retry(
+    client: AsyncClient, session: AsyncSession, repo: Repository, settings: Settings
+) -> None:
+    """The listing right after the failure does not show the comment yet: the error is raised (the
+    worker retries the step, transient), and the retry's look-before-posting finds it."""
+    await send_webhook(client, "issues", issue_payload("labeled"), "d1")
+    gh = TimesOutAfterPosting(lagging=True)
     task = await _task(session)
     with pytest.raises(httpx.ReadTimeout) as err:
         await run_context_validation(session, task, gh, ScriptedValidator(_unsupported()), settings)
     assert classify_failure(err.value, phase="step", now=0).kind == "transient"
     await session.rollback()
-    assert await _kinds(session) == []  # nothing records that a comment may exist
+    assert await _kinds(session) == []
 
     await _validate(session, gh, ScriptedValidator(_unsupported()), settings)  # the worker's retry
     assert (await _task(session)).state is TaskState.BLOCKED
     assert len(gh.posted) == 1, gh.posted
+    assert await _kinds(session) == ["unsupported"]
 
 
 async def test_permanent_post_failure_still_ends_blocked_without_row(

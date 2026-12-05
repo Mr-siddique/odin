@@ -60,4 +60,5 @@ The developer's fix round gets the open findings of both sources (with `source`)
 - A review round costs a clone + install plus the reviewer's tokens; a reviewer-driven fix costs a developer round, a QA round (checks + agent) and another review.
 - Residual (same as QA's, ADR-0018): disputes match by exact id; any rewording counts as new evidence; code run by the install command can reach the gateway before the marker (metered, within budget); a comment posted then a failed commit can be posted again on the retry.
 - A task can reach APPROVED with an open blocking finding only through an inconsistent state (QA approved without resolving its own finding); the PR step's gate refuses it.
-- Not built: PR creation and Odin's final check run (chunk 9), per-repo reviewer time/turn overrides, cost in the PR.
+- Not built: per-repo reviewer time/turn overrides.
+- Chunk 9 (ADR-0020): the PR step owns the gate. It reads the branch head live from GitHub, runs Odin's final checks, then calls `pr_gate(session, task, head_sha=live)` right before opening the PR (with the cost in the PR body). The residual "a comment posted then a failed commit can be posted again" is closed by look-before-posting.

@@ -16,7 +16,7 @@ from odin.github.client import IssueSnapshot
 from odin.orchestrator.comments import CLARIFICATION_MARKER
 from odin.orchestrator.context import UNSUPPORTED_FALLBACK_REASON, run_context_validation
 from odin.services.tasks import TaskSuperseded, is_superseded, transition
-from tests.conftest import API_TOKEN, FakeGitHub, comment_payload, issue_payload, send_webhook
+from tests.conftest import API_TOKEN, FakeGitHub, comment_payload, issue_payload, send_webhook, strip_post_marker
 
 INSUFFICIENT = ContextVerdict(
     sufficient=False,
@@ -316,7 +316,7 @@ async def test_unsupported_issue_gets_one_line_comment_and_blocks(
     assert len(gh.posted) == 1
     body = gh.posted[0]
     assert body.startswith(CLARIFICATION_MARKER + "\n")
-    visible = body.removeprefix(CLARIFICATION_MARKER + "\n")
+    visible = strip_post_marker(body).removeprefix(CLARIFICATION_MARKER + "\n")
     assert "\n" not in visible
     assert visible == (
         "Odin can't work on this issue: It looks like a question rather than a code change. If it is a code "
@@ -354,7 +354,7 @@ async def test_unsupported_reason_is_neutralised(
     task = await _validate(session, gh, ScriptedValidator(_unsupported(evil)), settings)
     assert task.state is TaskState.BLOCKED
     body = gh.posted[0]
-    visible = body.removeprefix(CLARIFICATION_MARKER + "\n")
+    visible = strip_post_marker(body).removeprefix(CLARIFICATION_MARKER + "\n")
     assert "\n" not in visible  # "/odin" can never start a line
     assert not has_odin_command(body)
     assert CLARIFICATION_MARKER not in visible and "<" not in visible and ">" not in visible

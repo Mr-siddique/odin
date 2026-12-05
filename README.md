@@ -28,6 +28,8 @@ curl -X POST localhost:8000/api/repositories \
 
 Then point a GitHub webhook at `POST /webhooks/github`. Use content type `application/json`, the same secret as `ODIN_GITHUB_WEBHOOK_SECRET`, and subscribe to the **Issues** and **Issue comments** events.
 
+The GitHub App needs these repository permissions: **Issues: write** (comments), **Contents: write** (pushing `odin/issue-<n>`), **Pull requests: write** (opening the PR) and **Metadata: read**. Odin opens the PR ready for review once QA and the reviewer approve the same commit and its own final run of the checks passes. It never merges.
+
 ### Before you enable Odin on a repository: keep CI secrets away from `odin/**`
 
 Odin's developer agent pushes its work to the branch `odin/issue-<n>` **in the same repository** (decision 21). The agent writes code that your CI may run (test scripts, build files, package manifests), and an issue could be written to steer it (prompt injection). Odin limits this: only repository insiders can trigger it, hidden HTML comments in issues are never shown to the agent, and pushes that change `.github/workflows/` are refused and stop the task. The remaining risk is yours to manage:
@@ -58,7 +60,7 @@ src/odin/
   domain/        pure logic: state machine, PR gate
   db/            SQLAlchemy models, session
   services/      task transitions + audit, webhook intake
-  orchestrator/  workflow steps (context validation; implement/QA/review next)
+  orchestrator/  workflow steps (context validation, developer, QA, review, PR)
   agents/        agent role Protocols + structured I/O models
   github/        REST client, webhook signature
   api/           FastAPI routes (webhooks, dashboard API)

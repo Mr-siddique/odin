@@ -2,6 +2,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import shutil
 import subprocess
 from collections.abc import AsyncIterator, Iterator, Sequence
@@ -17,7 +18,14 @@ from sqlalchemy.pool import StaticPool
 
 from odin.config import Settings
 from odin.db.models import Base, Repository
-from odin.github.client import IssueComment, IssueSnapshot, RepoFile, group_doc_paths, match_doc_entries
+from odin.github.client import (
+    IssueComment,
+    IssueSnapshot,
+    PullRequest,
+    RepoFile,
+    group_doc_paths,
+    match_doc_entries,
+)
 from odin.main import create_app
 
 # Hermetic: odin-worker's startup sandbox sweep would call the real docker CLI (ADR-0014).
@@ -33,8 +41,12 @@ DOCKER_TEST_PREFIX = "odintest"
 
 
 @pytest.fixture(scope="session", autouse=True)
-def _remove_docker_test_objects() -> Iterator[None]:
+def _remove_docker_test_objects(request: pytest.FixtureRequest) -> Iterator[None]:
     yield
+    # Only a session that ran Docker tests cleans up: a plain ``pytest -q`` running at the same time
+    # as a ``-m "docker or online"`` session must not remove that session's live containers.
+    if not any(item.get_closest_marker(m) for item in request.session.items for m in ("docker", "online")):
+        return
     if shutil.which("docker") is None:
         return
 
@@ -170,6 +182,14 @@ def comment_payload(
     }
 
 
+_POST_MARKER = re.compile(r"\n\n<!-- odin:post [^>]*-->\Z")
+
+
+def strip_post_marker(body: str) -> str:
+    """An Odin comment without its trailing decision-28 marker (``github.writes.with_marker``)."""
+    return _POST_MARKER.sub("", body)
+
+
 # A ready repository by default: a root CLAUDE.md comfortably above the minimum size (ADR-0015).
 DEFAULT_REPO_TREE: dict[str, list[dict[str, Any]]] = {"": [{"name": "CLAUDE.md", "type": "file", "size": 4096}]}
 
@@ -185,6 +205,11 @@ class FakeGitHub:
         self.contents_calls: list[str] = []
         # Branches on "GitHub" (name -> head); the developer tests' fake publisher pushes here.
         self.branches: dict[str, str] = {}
+        # Pull requests (decision 28/29): every one created, with its base, title, body and state.
+        self.pulls: list[dict[str, Any]] = []
+        self.pr_creates = 0
+        self.pr_closes: list[int] = []
+        self.comment_listings = 0
 
     async def find_agent_docs(self, repo_full_name: str, paths: Sequence[str], *, min_bytes: int = 1) -> list[RepoFile]:
         found: list[RepoFile] = []
@@ -225,3 +250,44 @@ class FakeGitHub:
 
     def add_comment(self, author: str, body: str, association: str = "NONE") -> None:
         self.comments.append(IssueComment(len(self.comments) + 1, author, False, body, datetime.now(UTC), association))
+
+    async def list_issue_comments(
+        self, repo_full_name: str, number: int, *, since: datetime | None = None
+    ) -> list[IssueComment]:
+        self.comment_listings += 1
+        return [c for c in self.comments if since is None or c.created_at >= since]
+
+    def _pull(self, pr: dict[str, Any]) -> PullRequest:
+        url = f"https://gh/{pr['repo']}/pull/{pr['number']}"
+        head_sha = self.branches.get(pr["head"], "")
+        # Odin's (the settings fixture's bot login) unless the test says who opened it.
+        return PullRequest(number=pr["number"], url=url, head_sha=head_sha, head_ref=pr["head"],
+                           author=pr.get("author", "odin-bot"))  # fmt: skip
+
+    async def close_pull_request(self, repo_full_name: str, number: int) -> None:
+        self.pr_closes.append(number)
+        for pr in self.pulls:
+            if (pr["repo"], pr["number"]) == (repo_full_name, number):
+                pr["state"] = "closed"
+
+    async def find_open_pull_request(self, repo_full_name: str, *, head: str, base: str) -> PullRequest | None:
+        for pr in self.pulls:
+            if (pr["repo"], pr["head"], pr["base"], pr["state"]) == (repo_full_name, head, base, "open"):
+                return self._pull(pr)
+        return None
+
+    async def create_pull_request(
+        self, repo_full_name: str, *, head: str, base: str, title: str, body: str
+    ) -> PullRequest:
+        self.pr_creates += 1
+        if await self.find_open_pull_request(repo_full_name, head=head, base=base) is not None:
+            req = httpx.Request("POST", f"https://api.github.com/repos/{repo_full_name}/pulls")
+            msg = {
+                "message": "Validation Failed",
+                "errors": [{"message": f"A pull request already exists for {head}."}],
+            }
+            raise httpx.HTTPStatusError("422", request=req, response=httpx.Response(422, request=req, json=msg))
+        pr = {"repo": repo_full_name, "number": 100 + len(self.pulls), "head": head, "base": base, "title": title,
+              "body": body, "state": "open", "draft": False}  # fmt: skip
+        self.pulls.append(pr)
+        return self._pull(pr)

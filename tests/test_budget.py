@@ -30,7 +30,7 @@ from odin.orchestrator.comments import CLARIFICATION_MARKER
 from odin.orchestrator.context import run_context_validation
 from odin.services.budget import event_cost, price_usage, task_spend
 from odin.worker import Outcome, WorkerDeps, claim_next, default_steps, run_claimed
-from tests.conftest import API_TOKEN, FakeGitHub
+from tests.conftest import API_TOKEN, FakeGitHub, strip_post_marker
 from tests.test_claude_context import T0, FakeAnthropic, _resolver, make_validator, message, ok
 from tests.test_intake_and_context import SUFFICIENT, ScriptedValidator
 
@@ -248,7 +248,9 @@ async def test_zero_repository_budget_blocks(sm: async_sessionmaker[AsyncSession
     deps = WorkerDeps(settings=settings, github=_resolver(gh), context_validator=make_validator(settings, fake))
     await run_claimed(sm, claim, default_steps(), deps, T0)
     assert fake.requests == []
-    assert gh.posted == [f"{CLARIFICATION_MARKER}\nNo budget left: 0.00 of 0.00, label `agent`."]
+    assert [strip_post_marker(p) for p in gh.posted] == [
+        f"{CLARIFICATION_MARKER}\nNo budget left: 0.00 of 0.00, label `agent`."
+    ]
     async with sm() as s:
         assert (await s.get(Task, task_id)).state is TaskState.BLOCKED  # type: ignore[union-attr]
 

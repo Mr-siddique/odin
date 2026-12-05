@@ -114,6 +114,12 @@ class Poster:
     async def get_issue_snapshot(self, repo_full_name: str, number: int) -> Any:
         raise AssertionError("not used")
 
+    async def list_issue_comments(self, repo_full_name: str, number: int, *, since: Any = None) -> list[Any]:
+        """Decision 28's look-before-posting: GitHub shows none of these (as if its listing lagged;
+        ``tests/test_comment_dedup.py`` covers a listing that shows them)."""
+        self.listings = getattr(self, "listings", 0) + 1
+        return []
+
     async def create_issue_comment(self, repo_full_name: str, number: int, body: str) -> int:
         await asyncio.sleep(0.005)
         if self.error is not None:

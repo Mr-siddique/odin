@@ -6,8 +6,8 @@ local bare "GitHub".
 
 developer run -> QA requests changes -> developer fix (answers QA's finding) -> QA approves ->
 the reviewer requests changes -> developer fix (answers the reviewer's finding) -> QA approves ->
-the reviewer approves -> APPROVED, the branch pushed after each developer round, both final
-approvals on the same commit.
+the reviewer approves -> APPROVED -> Odin's final checks -> PR_CREATED, the branch pushed after
+each developer round, both final approvals on the same commit.
 
 Marked ``docker`` and ``online`` like ``tests/test_developer_docker.py`` (whose fixtures and helpers
 this file reuses). Run with ``uv run pytest -q -m "docker or online"``.
@@ -37,6 +37,7 @@ from odin.db.models import Approval, Finding
 from odin.domain.gates import ApprovalKind
 from odin.domain.states import TaskState
 from odin.orchestrator.develop import DeveloperDeps, new_run_id, run_development
+from odin.orchestrator.pr import run_pr
 from odin.orchestrator.qa import run_qa
 from odin.orchestrator.review import run_review
 from odin.sandbox.claude_code import ClaudeCodeConfig, ClaudeCodeInstaller
@@ -329,7 +330,7 @@ async def test_developer_qa_reviewer_loop_end_to_end(
     assert all(a.requirements_version == task.requirements_version for a in approvals)
     assert [c["name"] for c in approvals[3].report["odin_checks"]] == ["hello"]
     assert approvals[3].report["odin_checks"][0]["passed"] is True
-    assert (await pr_gate(session, task)).allowed
+    assert (await pr_gate(session, task, head_sha=task.head_sha)).allowed
     await session.commit()
     # Each finding went to the developer, was answered and resolved by its own source's next round.
     found = {f.key: f for f in (await session.execute(select(Finding).where(Finding.task_id == task.id))).scalars()}
@@ -355,5 +356,25 @@ async def test_developer_qa_reviewer_loop_end_to_end(
     # QA and the reviewer changed nothing in the repository (their reports live under .git/odin).
     assert await _events(session, task, "qa.repository_changed") == []
     assert await _events(session, task, "review.repository_changed") == []
+
+    # The PR step (ADR-0020): Odin's final checks in a fresh sandbox without the LLM gateway, the
+    # gate on the live head, then one ready-for-review PR (FakeGitHub's PR API) and one comment.
+    github.branches["odin/issue-5"] = third
+    agent_requests = len(rig.fake.requests())
+    await session.commit()
+    await run_pr(session, task, github, rig.deps, rig.settings, spent_usd=0.0,
+                 run_id=new_run_id(task.version, prefix="p"))  # fmt: skip
+    await session.commit()
+    assert task.state is TaskState.PR_CREATED, (github.posted, await _events(session, task, "pr.checks_failed"))
+    (pull,) = github.pulls
+    assert (pull["head"], pull["base"], pull["draft"]) == ("odin/issue-5", "main", False)
+    for part in ("Closes #5", "`hello.txt`", "`hello` (`test -s hello.txt`): passed"):
+        assert part in pull["body"], (part, pull["body"])
+    assert task.pr_number == 100 and len(github.posted) == 1 and "#100" in github.posted[0]
+    (opened,) = await _events(session, task, "pr.opened")
+    assert opened["pr_head_sha"] == third and opened["gate"]["allowed"] is True
+    assert [c["name"] for c in opened["checks"]] == ["hello"] and opened["checks"][0]["passed"] is True
+    assert len(rig.fake.requests()) == agent_requests, "the PR step makes no LLM request"
+
     # Cleanup: no container of this task is left.
     assert _docker("ps", "-a", "--filter", f"label={PREFIX}.task={task.id}", "--format", "{{.Names}}") == ""

@@ -198,7 +198,7 @@ async def _finish(
             settings.round_limit_comment_template(), rounds=task.fix_iterations,
             findings=findings_list(verdict.blocking), progress=progress_line(branch_span), label=label,
         )  # fmt: skip
-        await post_comment(session, task, github, claimed_version, body, "review_round_limit")
+        await post_comment(session, task, github, settings, claimed_version, body, "review_round_limit")
         await record_round(session, task, kind=ApprovalKind.REVIEW, sha=sha, verdict=verdict, report=round_report)
         record_event(session, task, "review.round_limit", event | {"max_fix_iterations": limit})
         await transition(session, task, TaskState.BLOCKED, f"review: fix-round limit ({limit}) reached")

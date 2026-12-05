@@ -22,7 +22,7 @@ from odin.agents.claude_review import REVIEW_REPORT_FILE, review_system_prompt, 
 from odin.agents.usage import AgentUsage, usage_sink
 from odin.config import Settings
 from odin.db.models import Approval, Finding, TaskEvent
-from odin.domain.gates import ApprovalKind
+from odin.domain.gates import ApprovalKind, GateDecision
 from odin.domain.qa import (
     DISPUTED_WITHOUT_NEW_EVIDENCE,
     REVIEW_ID_PREFIX,
@@ -144,7 +144,7 @@ async def test_review_approval_is_bound_to_the_sha_and_approves(
     assert nit.key == "review-nit" and nit.status == "info"
     # G2: the PR step's gate (chunk 9) would allow this head; the review step itself does not call it.
     async with sm() as s:
-        assert (await pr_gate(s, await dev._load(s, task_id))).allowed
+        assert (await _gate(s, task_id)).allowed
     assert rig.github.posted == []
     # The run: Odin installs (zero tokens) but does not re-run the checks; the reviewer model and limits.
     ws = rig.ws
@@ -166,12 +166,13 @@ async def test_pr_gate_reads_the_latest_approvals(sm: async_sessionmaker[AsyncSe
     task_id = await _seed_review(sm)
     async with sm() as s:
         task = await dev._load(s, task_id)
-        assert (await pr_gate(s, task)).reasons == ["no review record"]
+        assert (await pr_gate(s, task, head_sha=task.head_sha)).reasons == ["no review record"]
     await _seed_approval(sm, task_id, kind=ApprovalKind.REVIEW)
     await _seed_approval(sm, task_id, sha=TIP2)  # a newer QA verdict on another commit
     async with sm() as s:
         task = await dev._load(s, task_id)
-        assert not (gate := await pr_gate(s, task)).allowed and "QA approval is stale" in gate.reasons[0]
+        gate = await pr_gate(s, task, head_sha=task.head_sha)
+        assert not gate.allowed and "QA approval is stale" in gate.reasons[0]
 
 
 # --- preconditions (G2) -----------------------------------------------------------------------------
@@ -616,7 +617,8 @@ async def test_scenario_e_review_rejects_then_approves_same_sha(
 ) -> None:
     """Developer -> QA approves -> the reviewer requests changes -> the developer fixes (answers the
     reviewer's finding) -> QA approves the new commit -> the reviewer approves it -> APPROVED, with
-    the QA and review approvals on the same final SHA and the gate allowing."""
+    the QA and review approvals on the same final SHA and the gate allowing -> Odin's final checks
+    -> PR_CREATED."""
     tip = dev.TIP
     answer = {"finding_id": "review-r1", "status": "fixed", "explanation": "Rejects zero and negative quantities."}
     answers = raw({"responses": [answer]})
@@ -627,6 +629,7 @@ async def test_scenario_e_review_rejects_then_approves_same_sha(
         LoopScript(head=tip, responses=answers),
         LoopScript(head=TIP2, report=raw(ql.report(sha=TIP2))),
         LoopScript(head=TIP2, review=rreport(sha=TIP2)),
+        LoopScript(head=TIP2),  # Odin's final checks in the PR step
         tips=(tip, TIP2),
     )
     task_id = await dev._seed(sm, state=TaskState.IMPLEMENTING, requirements_version=1)
@@ -656,6 +659,23 @@ async def test_scenario_e_review_rejects_then_approves_same_sha(
         assert "Rejects zero and negative quantities." in ws.files[PROMPT_FILE].decode()
     assert rig.github.posted == []
     async with sm() as s:
-        assert (await pr_gate(s, await dev._load(s, task_id))).allowed
+        assert (await _gate(s, task_id)).allowed
     usage = await dev._events(sm, task_id, "agent.usage")
     assert {e.payload["role"] for e in usage} == {"developer", "qa", "reviewer"}
+    # The PR step: Odin's final checks on TIP2, then one ready-for-review PR and one issue comment.
+    await ql._run_worker(sm, settings, rig)
+    task = await dev._state(sm, task_id)
+    assert task.state is TaskState.PR_CREATED and task.pr_number == 100
+    (pull,) = rig.github.pulls
+    assert (pull["head"], pull["draft"]) == ("odin/issue-7", False) and "Closes #7" in pull["body"]
+    assert not rig.sandbox.workspaces[6].claude_ran
+    (comment,) = rig.github.posted
+    assert "#100" in comment and TIP2 in comment
+    (opened,) = await dev._events(sm, task_id, "pr.opened")
+    assert opened.payload["gate"]["allowed"] is True and opened.payload["pr_head_sha"] == TIP2
+
+
+async def _gate(s: AsyncSession, task_id: int) -> GateDecision:
+    """The PR gate with the task's own head as the live head (the PR step reads it from GitHub)."""
+    task = await dev._load(s, task_id)
+    return await pr_gate(s, task, head_sha=task.head_sha)

@@ -46,13 +46,13 @@ from odin.agents.claude_code import (
 from odin.agents.claude_qa import GIT_STATE_COMMAND, remove_file_command
 from odin.agents.usage import report_usage
 from odin.config import Settings
-from odin.db.models import Clarification, Task
+from odin.db.models import Task
 from odin.domain.agent_docs import ready_docs
 from odin.domain.developer import LIMIT_ENDS, Progress, RunEnd, render_failed, render_stopped, stop_reason_text
 from odin.domain.qa import CheckRun, Finding, InvalidAgentFile, PriorFinding, QAReport, parse_report
 from odin.domain.states import TaskState
 from odin.github.client import GitHubGateway, IssueSnapshot
-from odin.orchestrator.comments import CLARIFICATION_MARKER
+from odin.orchestrator.comments import CLARIFICATION_MARKER, post_and_record
 from odin.orchestrator.context import code_span, sanitize_question, trusted_view
 from odin.redaction import printable, redact_secrets
 from odin.sandbox.clone import branch_for_issue
@@ -63,7 +63,7 @@ from odin.sandbox.protocols import ExecResult, Workspace, WorkspaceSpec
 from odin.services.budget import budget_for
 from odin.services.checkpoints import Checkpoint, save_checkpoint
 from odin.services.findings import LoopContext
-from odin.services.tasks import ensure_not_superseded, record_event, transition
+from odin.services.tasks import record_event, transition
 
 if TYPE_CHECKING:
     from odin.orchestrator.develop import DeveloperDeps
@@ -417,11 +417,11 @@ async def gateway_events(ws: Workspace, prefix: str) -> list[dict[str, object]]:
 
 
 async def post_comment(
-    session: AsyncSession, task: Task, github: GitHubGateway, claimed_version: int, body: str, kind: str
-) -> None:
-    await ensure_not_superseded(session, task.id, claimed_version)
-    comment_id = await github.create_issue_comment(task.repository.full_name, task.issue_number, body)
-    session.add(Clarification(task_id=task.id, kind=kind, github_comment_id=comment_id, body=body))
+    session: AsyncSession, task: Task, github: GitHubGateway, settings: Settings, claimed_version: int, body: str,
+    kind: str,
+) -> None:  # fmt: skip
+    """Post once (decision 28: ``kind`` is the marker's purpose) and record the ``Clarification``."""
+    await post_and_record(session, task, github, settings, claimed_version, body, kind)
 
 
 def comment_context(task: Task) -> tuple[str, str, Progress]:
@@ -451,7 +451,7 @@ async def finish_stop_or_failure(
                                   agent=role.agent)  # fmt: skip
         text = render_stopped(settings.stopped_comment_template(), reason=reason, spent_usd=outcome.spent_usd,
                               budget_usd=outcome.budget_usd, progress=progress, label=label)  # fmt: skip
-        await post_comment(session, task, github, claimed_version, f"{CLARIFICATION_MARKER}\n{text}",
+        await post_comment(session, task, github, settings, claimed_version, f"{CLARIFICATION_MARKER}\n{text}",
                            f"{role.prefix}_{outcome.end.value}")  # fmt: skip
         record_event(session, task, f"{role.prefix}.stopped", payload | {"end": outcome.end.value})
         await transition(session, task, TaskState.BLOCKED, f"{role.title} stopped: {reason}")
@@ -461,7 +461,7 @@ async def finish_stop_or_failure(
         failure = outcome.failure or f"{role.name}_error"
         text = render_failed(settings.failed_comment_template(), failure=failure, spent_usd=outcome.spent_usd,
                              budget_usd=outcome.budget_usd, progress=progress, label=label)  # fmt: skip
-        await post_comment(session, task, github, claimed_version, f"{CLARIFICATION_MARKER}\n{text}",
+        await post_comment(session, task, github, settings, claimed_version, f"{CLARIFICATION_MARKER}\n{text}",
                            f"{role.prefix}_failed")  # fmt: skip
         record_event(session, task, f"{role.prefix}.failed", payload | {"failure": failure})
         await transition(session, task, TaskState.BLOCKED, f"{role.title} failed: {failure}")
@@ -473,11 +473,11 @@ def progress_line(branch_span: str) -> str:
     return f"The work so far is on the branch {branch_span}."
 
 
-def inert(summary: str) -> str:
+def inert(summary: str, limit: int = 200) -> str:
     """Agent text as one inert line in a public comment: the context validator's hardening (no HTML,
     links, mentions or cross-references), backticks as apostrophes (no code span pairing with the
-    ids'), and emphasis characters escaped."""
-    text = sanitize_question(summary.replace("`", "'"), 200)
+    ids'), and emphasis characters escaped. At most ``limit`` visible characters."""
+    text = sanitize_question(summary.replace("`", "'"), limit)
     return re.sub(r"([*_~])", r"\\\1", text)
 
 

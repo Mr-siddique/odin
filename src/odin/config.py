@@ -29,6 +29,18 @@ from odin.domain.developer import (
     STOPPED_PLACEHOLDERS,
     check_template,
 )
+from odin.domain.pr import (
+    BODY_PLACEHOLDERS,
+    CHECKS_FAILED_PLACEHOLDERS,
+    CREATED_PLACEHOLDERS,
+    DEFAULT_BODY,
+    DEFAULT_CHECKS_FAILED_COMMENT,
+    DEFAULT_CREATED_COMMENT,
+    DEFAULT_GATE_REFUSED_COMMENT,
+    DEFAULT_TITLE,
+    GATE_REFUSED_PLACEHOLDERS,
+    TITLE_PLACEHOLDERS,
+)
 from odin.domain.pricing import ModelPrice, UnknownModelPrice, price_for
 from odin.domain.qa import (
     DEFAULT_ENVIRONMENT_COMMENT,
@@ -349,6 +361,32 @@ class Settings(BaseSettings):
     # shown to the reviewer; the rest is left out.
     reviewer_qa_items: int = Field(default=20, ge=1, le=200)
 
+    # The pull request (chunk 9, product decisions 25/28/29, ADR-0020). Title and body templates
+    # (empty = built-in). Title placeholders: {title} (the issue's title, made plain), {number}.
+    # Body placeholders: {link} (the issue link line), {summary}, {requirements}, {files}, {checks},
+    # {qa}, {review}, {rounds}, {limitations}, {cost}; all Odin-rendered, agent text neutralised.
+    pr_title_template: str = ""
+    pr_body_template: str = ""
+    # How the body links the issue: a closing keyword (the issue closes when the PR is merged into
+    # the default branch) or "Refs" (linked only).
+    pr_issue_keyword: Literal["Closes", "Fixes", "Resolves", "Refs"] = "Closes"
+    # The body is cut (at a line, with a note) to stay under this; GitHub's limit is 65536.
+    pr_body_max_chars: int = Field(default=60_000, ge=2000, le=65_536)
+    # Items listed per section (files, checks, findings, gaps); the rest are counted.
+    pr_list_items: int = Field(default=20, ge=1, le=200)
+    # The developer's summary in the body is cut to this many characters.
+    pr_summary_max_chars: int = Field(default=3000, ge=200, le=20_000)
+    # Issue comment linking the new PR. Placeholders: {link}, {sha}.
+    pr_created_comment: str = ""
+    # Odin's final checks failed on the approved commit (no PR, BLOCKED). Placeholders: {checks},
+    # {progress}, {label}.
+    pr_checks_failed_comment: str = ""
+    # The G2 gate refused the PR (BLOCKED). Placeholders: {reasons}, {progress}, {label}.
+    pr_gate_refused_comment: str = ""
+    # Decision 28: before posting, Odin lists the issue's comments updated since the task's latest
+    # state change minus this margin (clock skew between Odin and GitHub).
+    comment_lookup_margin_seconds: float = Field(default=600, ge=0, le=86_400)
+
     # Claude Code, the developer agent's CLI (ADR-0017). The worker downloads this pinned version's
     # standalone Linux binary once (verified against the release manifest's SHA-256) into the cache
     # and copies it into each sandbox; the sandbox itself never downloads it.
@@ -601,6 +639,48 @@ class Settings(BaseSettings):
     @classmethod
     def _environment_comment(cls, value: str) -> str:
         return check_template(value, ENVIRONMENT_PLACEHOLDERS, "ODIN_QA_ENVIRONMENT_COMMENT")
+
+    @field_validator("pr_title_template")
+    @classmethod
+    def _pr_title(cls, value: str) -> str:
+        return check_template(value, TITLE_PLACEHOLDERS, "ODIN_PR_TITLE_TEMPLATE")
+
+    @field_validator("pr_body_template")
+    @classmethod
+    def _pr_body(cls, value: str) -> str:
+        return check_template(value, BODY_PLACEHOLDERS, "ODIN_PR_BODY_TEMPLATE")
+
+    @field_validator("pr_created_comment")
+    @classmethod
+    def _pr_created(cls, value: str) -> str:
+        return check_template(value, CREATED_PLACEHOLDERS, "ODIN_PR_CREATED_COMMENT")
+
+    @field_validator("pr_checks_failed_comment")
+    @classmethod
+    def _pr_checks_failed(cls, value: str) -> str:
+        return check_template(value, CHECKS_FAILED_PLACEHOLDERS, "ODIN_PR_CHECKS_FAILED_COMMENT")
+
+    @field_validator("pr_gate_refused_comment")
+    @classmethod
+    def _pr_gate_refused(cls, value: str) -> str:
+        return check_template(value, GATE_REFUSED_PLACEHOLDERS, "ODIN_PR_GATE_REFUSED_COMMENT")
+
+    def pr_title(self) -> str:
+        return self.pr_title_template if self.pr_title_template.strip() else DEFAULT_TITLE
+
+    def pr_body(self) -> str:
+        return self.pr_body_template if self.pr_body_template.strip() else DEFAULT_BODY
+
+    def pr_created_template(self) -> str:
+        return self.pr_created_comment if self.pr_created_comment.strip() else DEFAULT_CREATED_COMMENT
+
+    def pr_checks_failed_template(self) -> str:
+        text = self.pr_checks_failed_comment
+        return text if text.strip() else DEFAULT_CHECKS_FAILED_COMMENT
+
+    def pr_gate_refused_template(self) -> str:
+        text = self.pr_gate_refused_comment
+        return text if text.strip() else DEFAULT_GATE_REFUSED_COMMENT
 
     def round_limit_comment_template(self) -> str:
         return self.qa_round_limit_comment if self.qa_round_limit_comment.strip() else DEFAULT_ROUND_LIMIT_COMMENT

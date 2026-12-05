@@ -131,7 +131,7 @@ async def _run(ctx: AgentRun) -> AgentOutcome:
     if not checks:
         return ctx.outcomes()("no_checks", RunEnd.FAILED)
     binary = await ctx.deps.installer.install(ws)
-    runs = await _run_checks(ws, settings, checks)
+    runs = await run_checks(ws, settings, checks)
     rules = qa_system_prompt(
         repository=task.repository.full_name, branch=ws.branch, sha=ws.head_sha, base_sha=ws.base_sha,
         agent_docs=ctx.docs, workspace=settings.sandbox_workspace_dir,
@@ -143,7 +143,7 @@ async def _run(ctx: AgentRun) -> AgentOutcome:
     return await ctx.agent(binary=binary, rules=rules, prompt=prompt, outcome=outcome)
 
 
-async def _run_checks(ws: Workspace, settings: Settings, checks: Mapping[str, str]) -> list[CheckRun]:
+async def run_checks(ws: Workspace, settings: Settings, checks: Mapping[str, str]) -> list[CheckRun]:
     """Odin's own run of the install command and every check (decision 25), on the clean checkout,
     before any agent touches the sandbox. Output kept as a cleaned tail."""
     runs: list[CheckRun] = []
@@ -180,7 +180,7 @@ async def _finish(
 
     if outcome.kind == "no_checks":
         body = f"{CLARIFICATION_MARKER}\n" + render_no_checks(settings.no_checks_comment_template(), label=label)
-        await post_comment(session, task, github, claimed_version, body, "qa_no_checks")
+        await post_comment(session, task, github, settings, claimed_version, body, "qa_no_checks")
         record_event(session, task, "qa.no_checks", payload)
         await transition(session, task, TaskState.BLOCKED, "QA: no checks configured or detected")
         return
@@ -203,7 +203,7 @@ async def _finish(
         body = f"{CLARIFICATION_MARKER}\n" + render_environment(
             settings.environment_comment_template(), checks=checks, label=label
         )
-        await post_comment(session, task, github, claimed_version, body, "qa_environment")
+        await post_comment(session, task, github, settings, claimed_version, body, "qa_environment")
         await _record_round(session, task, sha, verdict, round_report, resolve_earlier=False)
         record_event(session, task, "qa.environment", event)
         await transition(session, task, TaskState.BLOCKED, "QA: checks failed because of the environment")
@@ -228,7 +228,7 @@ async def _finish(
             findings=findings_list([*verdict.blocking, *review_open]), progress=progress_line(branch_span),
             label=label,
         )  # fmt: skip
-        await post_comment(session, task, github, claimed_version, body, "qa_round_limit")
+        await post_comment(session, task, github, settings, claimed_version, body, "qa_round_limit")
         await _record_round(session, task, sha, verdict, round_report)
         record_event(session, task, "qa.round_limit", event | {
             "max_fix_iterations": limit, "open_review_findings": [p.key for p in review_open],

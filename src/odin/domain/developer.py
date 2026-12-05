@@ -96,6 +96,15 @@ FAILURE_REASONS = {
         "its senior review only starts on a commit Odin's QA approved for the current requirements, and the "
         "branch's commit has no such approval"
     ),
+    # The PR step (chunk 9, ADR-0020).
+    "pr_branch_moved": (
+        "its branch no longer points at the commit its QA and senior review agents approved (someone else "
+        "pushed to it or deleted it), and Odin only opens a pull request for the approved commit"
+    ),
+    "pr_foreign": (
+        "an open pull request from its branch already exists that Odin did not open, and Odin never takes "
+        "over someone else's pull request (close it, then try again)"
+    ),
 }
 
 # ``{reason}`` of the push-rejected comment, per ``sandbox.push.REJECTION_KINDS``: fixed phrases, never

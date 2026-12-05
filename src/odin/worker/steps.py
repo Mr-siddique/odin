@@ -29,6 +29,7 @@ from odin.github.app_auth import GitHubAppAuth
 from odin.github.client import GitHubGateway
 from odin.orchestrator.context import run_context_validation
 from odin.orchestrator.develop import DeveloperDeps, new_run_id, run_development
+from odin.orchestrator.pr import run_pr
 from odin.orchestrator.qa import run_qa
 from odin.orchestrator.review import run_review
 from odin.services.checkpoints import Checkpoint
@@ -160,21 +161,24 @@ implement_step = _loop_step("developer", run_development, "d")
 qa_step = _loop_step("QA", run_qa, "q")
 # REVIEW_IN_PROGRESS: the senior reviewer on QA's approved commit (ADR-0019).
 review_step = _loop_step("review", run_review, "r")
+# APPROVED: Odin's final checks (a sandbox without an LLM gateway), the G2 gate, the PR (ADR-0020).
+pr_step = _loop_step("PR", run_pr, "p")
 
 
-# States that need the sandbox and Claude Code (``WorkerDeps.developer``).
+# States that need the sandbox (``WorkerDeps.developer``): Claude Code, or (APPROVED) Odin's final checks.
 SANDBOX_STATES = (
     TaskState.READY_TO_START,
     TaskState.IMPLEMENTING,
     TaskState.FIXING,
     TaskState.QA_IN_PROGRESS,
     TaskState.REVIEW_IN_PROGRESS,
+    TaskState.APPROVED,
 )
 
 
 def default_steps() -> dict[TaskState, Step]:
-    """Context validation (chunk 5), the developer (chunk 6b), the developer <-> QA loop (chunk 7)
-    and the senior reviewer (chunk 8). APPROVED has no step until the PR (chunk 9)."""
+    """Context validation (chunk 5), the developer (chunk 6b), the developer <-> QA loop (chunk 7),
+    the senior reviewer (chunk 8) and the pull request (chunk 9)."""
     return {
         TaskState.VALIDATING_CONTEXT: Step(validate_context_step, needs_github=True),
         TaskState.READY_TO_START: Step(start_implementation_step, needs_github=False),
@@ -182,4 +186,5 @@ def default_steps() -> dict[TaskState, Step]:
         TaskState.QA_IN_PROGRESS: Step(qa_step, needs_github=True),
         TaskState.FIXING: Step(implement_step, needs_github=True),
         TaskState.REVIEW_IN_PROGRESS: Step(review_step, needs_github=True),
+        TaskState.APPROVED: Step(pr_step, needs_github=True),
     }

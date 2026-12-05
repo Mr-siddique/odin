@@ -173,7 +173,9 @@ and fix what your change broke. Do not build native mobile apps and do not run e
 or browser tests.
 6. Commit your work on the current branch with clear commit messages. Do not create or switch \
 branches, push, rewrite commits you did not make, or change git remotes or git configuration: Odin \
-publishes the branch.
+publishes the branch. Commit messages must not contain GitHub closing keywords with an issue \
+reference (such as "Fixes #12", "Closes owner/repo#12" or "Resolves" followed by an issue URL): \
+merging would close issues. Odin's pull request links the issue itself.
 7. When you are done, reply with a short summary of what you changed and how you checked it.
 """
 

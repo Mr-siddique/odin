@@ -125,20 +125,52 @@ def _record(approval: Approval) -> ApprovalRecord:
     )  # fmt: skip
 
 
-async def pr_gate(session: AsyncSession, task: Task) -> GateDecision:
+async def pr_gate(session: AsyncSession, task: Task, *, head_sha: str | None) -> GateDecision:
     """G2 with what is stored now: the latest QA and REVIEW approvals, the open blocking findings
-    (both sources), the task's head and requirements version (``domain.gates.evaluate_pr_gate``).
-    The review step calls it before APPROVED; the PR step (chunk 9) must call it again right before
-    opening the PR."""
+    (both sources) and the task's requirements version, against ``head_sha``: the branch head read
+    **live from GitHub** right before (ADR-0005; never ``task.head_sha``, so a push nobody expected
+    also refuses) (``domain.gates.evaluate_pr_gate``). The PR step calls it right before it adopts
+    or opens the pull request (ADR-0020)."""
     qa = await _latest_approval(session, task.id, ApprovalKind.QA)
     review = await _latest_approval(session, task.id, ApprovalKind.REVIEW)
     return evaluate_pr_gate(
         context_validated=task.validated_requirements is not None,
-        head_sha=task.head_sha,
+        head_sha=head_sha,
         requirements_version=task.requirements_version,
         latest_qa=_record(qa) if qa is not None else None,
         latest_review=_record(review) if review is not None else None,
         open_blocking_findings=await open_blocking_count(session, task.id),
+    )
+
+
+@dataclass(frozen=True)
+class PrInputs:
+    """What the PR body reports (spec §9, ADR-0020), read after the gate: the latest QA and review
+    round reports, their non-blocking findings, the disputes that stood, the developer's summary."""
+
+    qa_report: dict[str, Any]
+    review_report: dict[str, Any]
+    non_blocking: tuple[PriorFinding, ...]
+    standing_disputes: tuple[PriorFinding, ...]
+    developer_summary: str
+
+
+async def pr_inputs(session: AsyncSession, task: Task) -> PrInputs:
+    loop = await load_loop_context(session, task.id)
+    qa = await _latest_approval(session, task.id, ApprovalKind.QA)
+    review = await _latest_approval(session, task.id, ApprovalKind.REVIEW)
+    approvals = {a.id: SOURCES[a.kind] for a in (qa, review) if a is not None}
+    info = await session.execute(
+        select(Finding)
+        .where(Finding.task_id == task.id, Finding.approval_id.in_(approvals), Finding.status == INFO)
+        .order_by(Finding.id)
+    )
+    return PrInputs(
+        qa_report=dict(qa.report) if qa is not None and isinstance(qa.report, dict) else {},
+        review_report=dict(review.report) if review is not None and isinstance(review.report, dict) else {},
+        non_blocking=tuple(_prior(r, approvals[r.approval_id], INFO) for r in info.scalars()),
+        standing_disputes=loop.standing_disputes,
+        developer_summary=loop.developer_summary,
     )
 
 
