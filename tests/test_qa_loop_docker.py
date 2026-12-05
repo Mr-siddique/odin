@@ -60,7 +60,7 @@ from tests.test_developer_docker import (
     _stop_fake,
     _task,
 )
-from tests.test_sandbox_docker import PREFIX, _docker_available, _git
+from tests.test_sandbox_docker import PREFIX, _docker_available, _git, write_odin_env
 
 pytestmark = [
     pytest.mark.docker,
@@ -222,7 +222,7 @@ class LoopRig:
 async def loop_rig(tmp_path: Path) -> AsyncIterator[LoopRig]:
     settings = _settings(
         tmp_path, qa_timeout_seconds=600, qa_max_turns=10, qa_check_timeout_seconds=60,
-        qa_checks={"hello": "test -s hello.txt"}, reviewer_timeout_seconds=600, reviewer_max_turns=10,
+        reviewer_timeout_seconds=600, reviewer_max_turns=10,
     )  # fmt: skip
     fake = await _start_loop_fake(settings)
     try:
@@ -241,6 +241,8 @@ async def loop_rig(tmp_path: Path) -> AsyncIterator[LoopRig]:
         _git(work, "init", "-q", "-b", "main")
         (work / "README.md").write_text("hello\n")
         (work / "CLAUDE.md").write_text("# Demo\nA demo repository for Odin's tests. Check: test -s hello.txt\n" * 5)
+        # Decision 31: the checks come from the default branch's .odin/checks.toml.
+        write_odin_env(work, checks={"hello": "test -s hello.txt"})
         _git(work, "add", "-A")
         _git(work, "commit", "-q", "-m", "init")
         origin = tmp_path / "origin.git"

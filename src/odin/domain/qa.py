@@ -4,7 +4,7 @@ ADR-0018, ADR-0019).
 Pure: no I/O. Holds
 
 - the check configuration: validation of a name -> command mapping and the resolution order
-  (repository ``checks``, then ``ODIN_QA_CHECKS``, then the detected stack's test command);
+  (repository ``checks``, then the repository's checks file from its default branch, decision 31);
 - the message-passing protocol between the agents (Pydantic models): a ``Finding``, the QA
   ``QAReport``, the reviewer's ``ReviewReport`` (same schema, ids start with ``review-``) and the
   developer's ``DeveloperResponses``. Both files are written by an agent inside
@@ -33,8 +33,6 @@ from odin.redaction import redact_secrets
 MAX_CHECKS = 20
 MAX_COMMAND_CHARS = 4000
 CHECK_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-# The name of the check made from the detected stack's test command.
-STACK_TEST_CHECK = "tests"
 # The name under which a failed install command is reported (reserved: no configured check may use it,
 # so the two never share a finding id).
 INSTALL_CHECK = "install"
@@ -62,21 +60,13 @@ def validate_checks(checks: Mapping[str, Any]) -> dict[str, str]:
     return out
 
 
-def resolve_checks(
-    repository_checks: Mapping[str, Any] | None, default_checks: Mapping[str, str], test_command: str | None
-) -> dict[str, str]:
-    """Decision 25: the repository's ``checks``, else ``ODIN_QA_CHECKS``, else the detected stack's
-    test command (which already includes the repository's ``test_command`` override and
-    ``ODIN_SANDBOX_TEST_<STACK>``), else nothing (the caller refuses to approve: comment + BLOCKED).
-    Raises ``ValueError`` for an invalid stored repository value."""
+def resolve_checks(repository_checks: Mapping[str, Any] | None, file_checks: Mapping[str, str]) -> dict[str, str]:
+    """Decision 31 (replaces decision 25's fallback chain): the operator's per-repository ``checks``
+    if non-empty, else the ``[checks]`` of the repository's checks file read from its default branch
+    (``domain.repo_env``). Raises ``ValueError`` for an invalid stored repository value (the caller
+    refuses to approve: no checks, never the file instead)."""
     repo = validate_checks(repository_checks or {})
-    if repo:
-        return repo
-    if default_checks:
-        return dict(default_checks)
-    if test_command and test_command.strip():
-        return {STACK_TEST_CHECK: test_command.strip()}
-    return {}
+    return repo or dict(file_checks)
 
 
 # -- untrusted strings -----------------------------------------------------------------------------
@@ -501,16 +491,16 @@ DEFAULT_ROUND_LIMIT_COMMENT = (
     "to continue."
 )
 DEFAULT_NO_CHECKS_COMMENT = (
-    "Odin can't check this change: no check command (tests, lint or type checks) is configured for this "
-    "repository and none could be detected from its files, and Odin's QA never approves without running "
-    "checks. An operator can configure the repository's checks (or ODIN_QA_CHECKS); then a maintainer can "
-    "remove and re-add the {label} label to continue."
+    "Odin can't check this change: the check commands configured for this repository by Odin's operator are "
+    "invalid, and Odin's QA never approves without running checks. An operator can fix or clear the "
+    "repository's checks (then the repository's own checks file applies); then a maintainer can remove and "
+    "re-add the {label} label to continue."
 )
 DEFAULT_ENVIRONMENT_COMMENT = (
     "Odin's checks failed in its sandbox ({checks}), and its QA agent found the cause in the environment "
-    "rather than in the code, so the change was not sent back to the developer. An operator can fix the "
-    "check commands, the install command or the sandbox image; then a maintainer can remove and re-add the "
-    "{label} label to continue."
+    "rather than in the code, so the change was not sent back to the developer. A maintainer can fix the "
+    "repository's sandbox files on the default branch (its Dockerfile, install and check commands), then "
+    "remove and re-add the {label} label to continue."
 )
 
 

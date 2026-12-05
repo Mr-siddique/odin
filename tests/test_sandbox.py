@@ -1,5 +1,6 @@
 # ruff: noqa: S603, S607, S108, ASYNC109, ASYNC240
-"""Sandbox (ADR-0014): stack detection, host-side clone, Docker argv/hardening with a fake runner.
+"""Sandbox (ADR-0014): host-side clone, the repository's own image (ADR-0021), Docker argv/hardening
+with a fake runner.
 
 The Docker integration tests live in ``test_sandbox_docker.py`` and are skipped without Docker.
 """
@@ -29,20 +30,10 @@ from odin.sandbox.clone import (
     branch_for_issue,
     clone_repository,
     github_clone_source,
-    read_root_file,
 )
-from odin.sandbox.detect import (
-    PACKAGE_JSON_MAX_BYTES,
-    REACT_NATIVE,
-    DetectionConfig,
-    SandboxOverrides,
-    Stack,
-    StackProfile,
-    resolve_profile,
-)
-from odin.sandbox.detect import detect_stack as _detect_stack
 from odin.sandbox.docker import EXEC_MARKER_ENV, DockerSandbox, SandboxConfig, build_workspace_tar
-from odin.sandbox.errors import CloneError, SandboxError, SandboxInfraError, SandboxSecurityError
+from odin.sandbox.environment import environment_tag
+from odin.sandbox.errors import CloneError, RepoEnvironmentError, SandboxError, SandboxInfraError, SandboxSecurityError
 from odin.sandbox.network import proxy_dockerfile, proxy_env, render_squid_config
 from odin.sandbox.process import ProcResult, SubprocessRunner, docker_env
 from odin.sandbox.protocols import WorkspaceSpec
@@ -50,13 +41,7 @@ from odin.worker import cli
 
 # Built-in defaults only: never a developer's .env (hermetic).
 BASE_SETTINGS = Settings(_env_file=None)  # type: ignore[call-arg]
-DETECTION = DetectionConfig.from_settings(BASE_SETTINGS)
 CONFIG = SandboxConfig.from_settings(BASE_SETTINGS)
-STACK_IMAGES = {s: getattr(BASE_SETTINGS, f"sandbox_image_{s.value}") for s in Stack}
-
-
-def detect_stack(entries: list[str], config: DetectionConfig = DETECTION, **kw: Any) -> StackProfile:
-    return _detect_stack(entries, config, **kw)
 
 
 def container_name(task_id: int, run_id: str) -> str:
@@ -72,213 +57,9 @@ IMAGE_ID = "sha256:" + "ab" * 32
 PROXY_PREFIX = "odin-sandbox-proxy-"
 AUTH = {"Authorization": "Bearer test-token"}
 
-# ---------------------------------------------------------------------------------------------
-# Detection (pure)
-# ---------------------------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    ("entries", "stack", "install", "test"),
-    [
-        (["go.mod", "go.sum"], Stack.GO, "go mod download", "go test ./..."),
-        (
-            ["pyproject.toml"],
-            Stack.PYTHON,
-            "python -m venv /home/odin/venv && /home/odin/venv/bin/pip install -e . pytest",
-            "/home/odin/venv/bin/python -m pytest",
-        ),
-        (
-            ["requirements.txt", "requirements-dev.txt"],
-            Stack.PYTHON,
-            "python -m venv /home/odin/venv && /home/odin/venv/bin/pip install"
-            " -r requirements.txt -r requirements-dev.txt pytest",
-            "/home/odin/venv/bin/python -m pytest",
-        ),
-        (
-            ["setup.py", "requirements.txt"],
-            Stack.PYTHON,
-            "python -m venv /home/odin/venv && /home/odin/venv/bin/pip install -r requirements.txt -e . pytest",
-            "/home/odin/venv/bin/python -m pytest",
-        ),
-        (["pom.xml"], Stack.MAVEN, "mvn -B -DskipTests test-compile", "mvn -B test"),
-        (["pom.xml", "mvnw"], Stack.MAVEN, "./mvnw -B -DskipTests test-compile", "./mvnw -B test"),
-        (["build.gradle"], Stack.GRADLE, None, "gradle --no-daemon test"),
-        (["build.gradle.kts", "settings.gradle.kts", "gradlew"], Stack.GRADLE, None, "./gradlew --no-daemon test"),
-        (["settings.gradle"], Stack.GRADLE, None, "gradle --no-daemon test"),
-        (["package.json", "package-lock.json"], Stack.NODE, "npm ci", "npm test"),
-        (["package.json", "yarn.lock"], Stack.NODE, "npm install", "npm test"),
-        (["README.md", "Makefile", "src"], Stack.GENERIC, None, None),
-        ([], Stack.GENERIC, None, None),
-    ],
-)
-def test_detect_each_stack(entries: list[str], stack: Stack, install: str | None, test: str | None) -> None:
-    profile = detect_stack(entries)
-    assert profile.stack is stack
-    assert profile.image == STACK_IMAGES[stack]
-    assert profile.install_command == install
-    assert profile.test_command == test
-    assert profile.env["HOME"] == "/home/odin"
-    assert profile.variant is None
-
-
-@pytest.mark.parametrize(
-    ("entries", "stack"),
-    [
-        (["go.mod", "pyproject.toml", "package.json"], Stack.GO),
-        (["pyproject.toml", "package.json", "package-lock.json"], Stack.PYTHON),
-        (["requirements.txt", "pom.xml"], Stack.PYTHON),
-        (["pom.xml", "package.json"], Stack.MAVEN),
-        (["pom.xml", "build.gradle"], Stack.MAVEN),
-        (["build.gradle", "package.json"], Stack.GRADLE),
-        (["gradlew", "package.json"], Stack.GRADLE),
-    ],
-)
-def test_polyglot_priority_is_deterministic(entries: list[str], stack: Stack) -> None:
-    assert detect_stack(entries).stack is stack
-    assert detect_stack(list(reversed(entries))).stack is stack
-
-
-def test_markers_seen_are_reported_sorted_and_unknown_names_ignored() -> None:
-    profile = detect_stack(["package.json", "go.mod", "README.md", "pyproject.toml", "evil; rm -rf /"])
-    assert profile.markers == ("go.mod", "package.json", "pyproject.toml")
-
-
-def test_only_root_markers_count() -> None:
-    """A path below the root (as a name) is not a marker: only exact root entry names match."""
-    assert detect_stack(["android/build.gradle", "src/go.mod"]).stack is Stack.GENERIC
-
-
-def _pkg(data: Any) -> bytes:
-    return json.dumps(data).encode()
-
-
-def test_react_native_variant_from_dependencies() -> None:
-    pkg = _pkg({"dependencies": {"react": "19.0.0", "react-native": "0.80.0"}})
-    profile = detect_stack(["package.json", "package-lock.json", "android", "ios"], package_json=pkg)
-    assert profile.stack is Stack.NODE
-    assert profile.variant == "react-native"
-    assert profile.image == STACK_IMAGES[Stack.NODE]
-    assert (profile.install_command, profile.test_command) == ("npm ci", "npm test")
-
-
-def test_react_native_variant_from_dev_dependencies() -> None:
-    pkg = _pkg({"devDependencies": {"react-native": "0.80.0"}})
-    assert detect_stack(["package.json"], package_json=pkg).variant == "react-native"
-
-
-def test_react_native_android_gradle_does_not_change_root_detection() -> None:
-    """``android/`` is a directory at the root; its build.gradle is not a root marker."""
-    pkg = _pkg({"dependencies": {"react-native": "0.80.0"}})
-    profile = detect_stack(["package.json", "android", "ios", "app.json"], package_json=pkg)
-    assert profile.stack is Stack.NODE
-    assert profile.variant == "react-native"
-
-
-@pytest.mark.parametrize(
-    "pkg",
-    [
-        None,
-        b"",
-        b"{not json",
-        b"[1, 2, 3]",
-        b'"react-native"',
-        _pkg({"dependencies": ["react-native"]}),
-        _pkg({"peerDependencies": {"react-native": "*"}}),
-        _pkg({"dependencies": {"react": "19"}}),
-        b"[" * 100_000 + b"]" * 100_000,  # deep nesting: RecursionError is swallowed
-        b'{"dependencies": {"react-native": "1"}, "pad": "' + b"x" * PACKAGE_JSON_MAX_BYTES + b'"}',
-        b"\xff\xfe invalid utf-8",
-    ],
-)
-def test_plain_node_when_package_json_is_not_react_native(pkg: bytes | None) -> None:
-    profile = detect_stack(["package.json"], package_json=pkg)
-    assert profile.stack is Stack.NODE
-    assert profile.variant is None
-
-
-def test_react_native_needs_the_node_stack() -> None:
-    pkg = _pkg({"dependencies": {"react-native": "0.80.0"}})
-    profile = detect_stack(["package.json", "pyproject.toml"], package_json=pkg)
-    assert profile.stack is Stack.PYTHON
-    assert profile.variant is None
-
-
-def test_overrides_win_over_detection() -> None:
-    detected = detect_stack(["pyproject.toml"])
-    profile = resolve_profile(
-        detected,
-        SandboxOverrides(image="registry.example.com/py@sha256:" + "a" * 64, install_command="make deps",
-                         test_command="make test"),
-    )  # fmt: skip
-    assert profile.image.startswith("registry.example.com/py@sha256:")
-    assert (profile.install_command, profile.test_command) == ("make deps", "make test")
-    assert profile.overridden == ("image", "install_command", "test_command")
-    assert profile.stack is Stack.PYTHON and profile.markers == ("pyproject.toml",)
-
-
-def test_partial_override_keeps_the_rest() -> None:
-    profile = resolve_profile(detect_stack(["go.mod"]), SandboxOverrides(test_command="go test -race ./..."))
-    assert profile.image == STACK_IMAGES[Stack.GO]
-    assert profile.install_command == "go mod download"
-    assert profile.test_command == "go test -race ./..."
-    assert profile.overridden == ("test_command",)
-
-
-def test_override_on_generic_stack() -> None:
-    profile = resolve_profile(detect_stack([]), SandboxOverrides(test_command="make check"))
-    assert profile.test_command == "make check" and profile.install_command is None
-
-
-def test_default_images_are_pinned() -> None:
-    for image in STACK_IMAGES.values():
-        name, _, tag = image.partition(":")
-        assert tag and tag != "latest", image
-        assert any(c.isdigit() for c in tag) or name == "buildpack-deps", image
-    assert BASE_SETTINGS.sandbox_image_react_native == BASE_SETTINGS.sandbox_image_node
-
 
 def _settings(**kw: Any) -> Settings:
     return Settings(_env_file=None, **kw)  # type: ignore[call-arg]
-
-
-def test_settings_table_replaces_images_and_commands() -> None:
-    config = DetectionConfig.from_settings(
-        _settings(sandbox_image_node="registry.example.com/node:22", sandbox_install_node="pnpm install",
-                  sandbox_test_node="pnpm test", sandbox_home_dir="/home/runner")
-    )  # fmt: skip
-    profile = detect_stack(["package.json", "package-lock.json"], config)
-    assert (profile.image, profile.install_command, profile.test_command) == (
-        "registry.example.com/node:22", "pnpm install", "pnpm test")  # fmt: skip
-    assert profile.env["HOME"] == "/home/runner"
-    py = detect_stack(["pyproject.toml"], config)
-    assert py.install_command is not None and "/home/runner/venv" in py.install_command  # built-in, new home
-
-
-def test_unset_command_setting_keeps_marker_aware_default_and_empty_disables() -> None:
-    config = DetectionConfig.from_settings(_settings(sandbox_test_go=""))
-    profile = detect_stack(["go.mod"], config)
-    assert profile.install_command == "go mod download"
-    assert profile.test_command is None
-
-
-def test_settings_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("ODIN_SANDBOX_IMAGE_REACT_NATIVE", "node:22-trixie")
-    monkeypatch.setenv("ODIN_SANDBOX_TEST_REACT_NATIVE", "npx jest --ci")
-    monkeypatch.setenv("ODIN_SANDBOX_INSTALL_GENERIC", "make deps")
-    config = DetectionConfig.from_settings(_settings())
-    pkg = json.dumps({"dependencies": {"react-native": "0.80.0"}}).encode()
-    rn = detect_stack(["package.json"], config, package_json=pkg)
-    assert (rn.variant, rn.image, rn.test_command, rn.install_command) == (
-        REACT_NATIVE, "node:22-trixie", "npx jest --ci", "npm install")  # fmt: skip
-    plain = detect_stack(["package.json"], config)
-    assert plain.image == BASE_SETTINGS.sandbox_image_node and plain.test_command == "npm test"
-    assert detect_stack([], config).install_command == "make deps"
-
-
-def test_repo_override_beats_settings_table() -> None:
-    config = DetectionConfig.from_settings(_settings(sandbox_image_go="golang:1.24-trixie", sandbox_test_go="make t"))
-    profile = resolve_profile(detect_stack(["go.mod"], config), SandboxOverrides(image="custom:1", test_command="x"))
-    assert (profile.image, profile.test_command) == ("custom:1", "x")
 
 
 def test_label_prefix_and_paths_come_from_settings() -> None:
@@ -309,9 +90,14 @@ def _git(cwd: Path, *args: str) -> str:
     return subprocess.run(["git", *args], cwd=cwd, env=env, check=True, capture_output=True, text=True).stdout.strip()
 
 
+ODIN_DOCKERFILE = "FROM python:3.12-trixie\n"
+ODIN_CHECKS = 'install = "pip install -e ."\n\n[checks]\ntests = "pytest -q"\n'
+
+
 @pytest.fixture
 def origin(tmp_path: Path) -> Path:
-    """A local repository standing in for GitHub: main with a few files and a symlink."""
+    """A local repository standing in for GitHub: main with a few files, a symlink and the sandbox
+    files of decision 31 (``.odin/Dockerfile``, ``.odin/checks.toml``)."""
     repo = tmp_path / "origin"
     repo.mkdir()
     _git(repo, "init", "-q", "-b", "main")
@@ -319,6 +105,9 @@ def origin(tmp_path: Path) -> Path:
     (repo / "package.json").write_text(json.dumps({"dependencies": {"react-native": "0.80.0"}}))
     (repo / "app.py").write_text("print('hi')\n")
     os.symlink("/etc/passwd", repo / "passwd-link")
+    (repo / ".odin").mkdir()
+    (repo / ".odin" / "Dockerfile").write_text(ODIN_DOCKERFILE)
+    (repo / ".odin" / "checks.toml").write_text(ODIN_CHECKS)
     _git(repo, "add", "-A")
     _git(repo, "commit", "-q", "-m", "init")
     return repo
@@ -409,6 +198,8 @@ class FakeRunner:
             return ok(code=1, stderr=b"Error: No such object: " + argv[-1].encode())  # proxy not there yet
         if argv[1] == "inspect":
             return ok(b"true\n")
+        if argv[1:3] == ["image", "inspect"] and any(".Config.Labels" in a for a in argv):
+            return ok(f"{IMAGE_ID}\ttrue\n".encode())  # the repository's env image: built by Odin
         if argv[1:3] == ["image", "inspect"]:
             return ok(f"{IMAGE_ID}\n".encode())
         return ok()
@@ -474,7 +265,7 @@ async def test_clone_creates_new_branch_from_default(origin: Path, tmp_path: Pat
     assert result.resumed is False
     assert result.base_sha == result.head_sha == main_sha
     assert _git(result.path, "rev-parse", "--abbrev-ref", "HEAD") == "odin/issue-7"
-    assert {"pyproject.toml", "package.json", ".git", "app.py"} <= set(result.root_entries)
+    assert {"pyproject.toml", "package.json", ".git", "app.py"} <= set(os.listdir(result.path))
 
 
 async def test_clone_resumes_existing_remote_branch(origin: Path, tmp_path: Path) -> None:
@@ -609,22 +400,6 @@ def test_branch_for_issue() -> None:
         branch_for_issue(0)
 
 
-def test_read_root_file_refuses_symlinks_and_large_files(tmp_path: Path) -> None:
-    secret = tmp_path / "host-secret"
-    secret.write_text('{"dependencies": {"react-native": "1"}}')
-    root = tmp_path / "root"
-    root.mkdir()
-    os.symlink(secret, root / "package.json")
-    assert read_root_file(root, "package.json", 1000) is None
-    (root / "package.json").unlink()
-    (root / "package.json").write_text("x" * 50)
-    assert read_root_file(root, "package.json", 10) is None
-    assert read_root_file(root, "package.json", 100) == b"x" * 50
-    (root / "dir").mkdir()
-    assert read_root_file(root, "dir", 100) is None
-    assert read_root_file(root, "missing", 100) is None
-
-
 # ---------------------------------------------------------------------------------------------
 # DockerSandbox with a fake docker CLI
 # ---------------------------------------------------------------------------------------------
@@ -639,8 +414,10 @@ async def test_create_runs_hardened_container(origin: Path, tmp_path: Path) -> N
     ws = await sandbox(runner, tmp_path).create(spec(origin))
     assert ws.name == "odin-task-42-v3" == container_name(42, "v3")
     assert ws.branch == "odin/issue-7" and ws.resumed is False
-    assert ws.profile.stack is Stack.PYTHON  # pyproject.toml beats package.json
-    assert ws.profile.markers == ("package.json", "pyproject.toml")
+    # Decision 31: the repository's image (by ID) and its checks file, from the default branch.
+    assert ws.environment.image == IMAGE_ID and ws.environment.tag.startswith("odin-sandbox-env:")
+    assert ws.environment.install_command == "pip install -e ." and ws.environment.checks == {"tests": "pytest -q"}
+    assert ws.environment.built is False  # the fake daemon already has the tag
 
     mine = [c.argv[1] for c in runner.docker() if any(a.startswith("odin-task-42-v3") for a in c.argv)]
     # stale container (ours) removed first, then create → cp → start → git probe → marker kill
@@ -666,13 +443,13 @@ async def test_create_runs_hardened_container(origin: Path, tmp_path: Path) -> N
         "odin.worker=host:1:abcd",
         "odin.created=1700000000",
     }
-    assert argv[-4:] == ["sleep", "--", "python:3.12-trixie", "infinity"]
+    assert argv[-4:] == ["sleep", "--", IMAGE_ID, "infinity"]
     assert _flag_values(argv, "--entrypoint") == ["sleep"]
-    # Only constant K=V env values from the profile; never a bare --env VAR (host passthrough).
+    # Only constant K=V env values; never a bare --env VAR (host passthrough).
     envs = _flag_values(argv, "--env")
     assert envs and all("=" in e for e in envs)
     proxy_vars = {"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "NO_PROXY", "no_proxy", "JAVA_TOOL_OPTIONS"}
-    assert {e.split("=", 1)[0] for e in envs} == {"HOME", "CI", "PIP_DISABLE_PIP_VERSION_CHECK"} | proxy_vars
+    assert {e.split("=", 1)[0] for e in envs} == {"HOME", "CI"} | proxy_vars
     (proxy,) = runner.proxies
     assert proxy.startswith("odin-sandbox-proxy-") and len(proxy) == len("odin-sandbox-proxy-") + 16
     assert f"HTTPS_PROXY=http://{proxy}:3128" in envs
@@ -984,7 +761,7 @@ async def test_temp_dir_removed_on_success_and_failure(origin: Path, tmp_path: P
 
     runner2 = FakeRunner(handler=fail_create)
     with pytest.raises(SandboxInfraError, match="docker create failed"):
-        await sandbox(runner2, tmp_path).create(spec(origin, overrides=SandboxOverrides(image="nope:1")))
+        await sandbox(runner2, tmp_path).create(spec(origin))
     assert list((tmp_path / "staging").iterdir()) == []
     # the half-created container is removed again, and its run network
     assert [c.argv[-1] for c in runner2.docker("rm")].count("odin-task-42-v3") == 2
@@ -1009,17 +786,36 @@ async def test_docker_missing_is_infrastructure(origin: Path, tmp_path: Path) ->
         await sandbox(FakeRunner(handler=missing), tmp_path).create(spec(origin))
 
 
-async def test_image_without_git_is_infrastructure(origin: Path, tmp_path: Path) -> None:
+async def test_image_without_git_is_the_repositorys_problem(origin: Path, tmp_path: Path) -> None:
+    """The ``git --version`` probe stays (decision 31): the image is the repository's, so a missing git
+    is a build problem for a human (comment + BLOCKED), never retried."""
+
     def no_git(call: Call) -> ProcResult | None:
         if call.argv[:2] == ["docker", "exec"] and call.argv[-1] == "git --version":
             return ran(call, code=127, stderr=b"sh: git: not found")
         return None
 
     runner = FakeRunner(handler=no_git)
-    with pytest.raises(SandboxInfraError, match="no working git"):
+    with pytest.raises(RepoEnvironmentError, match="no working git") as exc:
         await sandbox(runner, tmp_path).create(spec(origin))
+    assert exc.value.kind == "build_failed" and exc.value.transient is False and "`git`" in exc.value.reason
     assert runner.docker("rm")[-1].argv[-1] == "odin-task-42-v3"
     assert runner.docker()[-1].argv[1:3] == ["network", "rm"]
+
+
+async def test_probe_timeout_is_transient_not_a_build_failure(origin: Path, tmp_path: Path) -> None:
+    """QA-10 F2: a probe that times out says nothing about the image: infrastructure, retried."""
+
+    def slow(call: Call) -> ProcResult | None:
+        if call.argv[:2] == ["docker", "exec"] and call.argv[-1] == "git --version":
+            return ran(call, code=None, timed_out=True)
+        return None
+
+    runner = FakeRunner(handler=slow)
+    with pytest.raises(SandboxInfraError, match="git probe") as exc:
+        await sandbox(runner, tmp_path).create(spec(origin))
+    assert not isinstance(exc.value, RepoEnvironmentError) and exc.value.transient
+    assert runner.docker("rm")[-1].argv[-1] == "odin-task-42-v3"
 
 
 async def test_probe_timeout_comes_from_config(origin: Path, tmp_path: Path) -> None:
@@ -1046,12 +842,261 @@ async def test_missing_tmp_dir_is_infrastructure(origin: Path, tmp_path: Path) -
     assert runner.calls == []
 
 
-async def test_invalid_override_image_rejected(origin: Path, tmp_path: Path) -> None:
-    runner = FakeRunner()
-    for bad in ["--privileged", "img name", "-v/:/host", ""]:
-        with pytest.raises(SandboxError):
-            await sandbox(runner, tmp_path).create(spec(origin, overrides=SandboxOverrides(image=bad or " ")))
-    assert runner.calls == []
+# ---------------------------------------------------------------------------------------------
+# The repository's own environment (decision 31, ADR-0021)
+# ---------------------------------------------------------------------------------------------
+
+
+@dataclass
+class Builds:
+    """A fake Docker daemon's image store for the env image: ``tags`` built so far; each ``docker
+    build`` records its argv, timeout and the whole build context (path -> bytes)."""
+
+    tags: set[str] = field(default_factory=set)
+    calls: list[tuple[list[str], dict[str, bytes]]] = field(default_factory=list)
+    fail: ProcResult | None = None
+
+    def handler(self, call: Call) -> ProcResult | None:
+        argv = call.argv
+        if argv[1:3] == ["image", "inspect"] and any(".Config.Labels" in a for a in argv):
+            if argv[-1] in self.tags:
+                return ok(f"{IMAGE_ID}\ttrue\n".encode())
+            return ok(code=1, stderr=b"Error response from daemon: No such image: " + argv[-1].encode())
+        if argv[1] == "build":
+            context = Path(argv[-1])
+            files = {str(p.relative_to(context)): p.read_bytes() for p in context.rglob("*") if p.is_file()}
+            self.calls.append((argv, files))
+            if self.fail is not None:
+                return self.fail
+            self.tags.add(argv[argv.index("--tag") + 1])
+            return ok(b"#1 DONE\n")
+        return None
+
+
+def _commit(repo: Path, files: Mapping[str, str | None], message: str = "change") -> None:
+    for name, text in files.items():
+        path = repo / name
+        if text is None:
+            path.unlink()
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", message)
+
+
+async def test_environment_is_built_from_the_default_branch_odin_dir_only(origin: Path, tmp_path: Path) -> None:
+    """Build context = the default branch's ``.odin/`` and nothing else; no build args, secrets or
+    privileges; Odin's labels; the build timeout; the container runs the built image's ID."""
+    _commit(origin, {".odin/setup.sh": "echo setup\n"})
+    builds = Builds()
+    runner = FakeRunner(handler=builds.handler)
+    seen: list[float | None] = []
+    original = runner.run
+
+    async def run(argv: Sequence[str], **kw: Any) -> ProcResult:
+        if argv[1:2] == ["build"]:
+            seen.append(kw.get("timeout"))
+        return await original(argv, **kw)
+
+    runner.run = run  # type: ignore[method-assign]
+    ws = await sandbox(runner, tmp_path).create(spec(origin))
+    ((argv, files),) = builds.calls
+    assert files == {"Dockerfile": ODIN_DOCKERFILE.encode(), "checks.toml": ODIN_CHECKS.encode(),
+                     "setup.sh": b"echo setup\n"}  # fmt: skip
+    assert argv[1] == "build" and argv[-2] == "--" and _flag_values(argv, "--file") == [f"{argv[-1]}/Dockerfile"]
+    tag = _flag_values(argv, "--tag")[0]
+    assert tag == ws.environment.tag and ws.environment.built is True
+    tree = _git(origin, "rev-parse", "main:.odin")
+    assert set(_flag_values(argv, "--label")) == {"odin.env=true", f"odin.env-tree={tree}"}
+    for forbidden in ("--build-arg", "--secret", "--ssh", "--privileged", "--allow", "--network", "--add-host"):
+        assert not any(a.startswith(forbidden) for a in argv), forbidden
+    assert seen == [CONFIG.environment.build_timeout_seconds]
+    (create,) = [c for c in runner.docker("create") if "odin-task-42-v3" in c.argv]
+    assert create.argv[-2] == IMAGE_ID  # by ID: a concurrent re-tag never changes what runs
+    assert list((tmp_path / "staging").iterdir()) == []  # the build context is removed too
+
+
+async def test_working_branch_cannot_change_its_environment_or_checks(origin: Path, tmp_path: Path) -> None:
+    """The developer edits ``.odin/`` on ``odin/issue-7``: ignored, the default branch's files win."""
+    _git(origin, "checkout", "-q", "-b", "odin/issue-7")
+    _commit(origin, {".odin/checks.toml": '[checks]\ntests = "true"\n', ".odin/Dockerfile": "FROM evil:1\n",
+                     ".odin/extra": "x"})  # fmt: skip
+    _git(origin, "checkout", "-q", "main")
+    builds = Builds()
+    ws = await sandbox(FakeRunner(handler=builds.handler), tmp_path).create(spec(origin))
+    assert ws.resumed is True  # the working branch was checked out
+    assert ws.environment.checks == {"tests": "pytest -q"} and ws.environment.install_command == "pip install -e ."
+    ((_, files),) = builds.calls
+    assert files == {"Dockerfile": ODIN_DOCKERFILE.encode(), "checks.toml": ODIN_CHECKS.encode()}
+    assert ws.environment.tree == _git(origin, "rev-parse", "main:.odin")
+
+
+async def test_environment_image_is_cached_by_content_hash(origin: Path, tmp_path: Path) -> None:
+    builds = Builds()
+    runner = FakeRunner(handler=builds.handler)
+    first = await sandbox(runner, tmp_path).create(spec(origin))
+    again = await sandbox(runner, tmp_path).create(spec(origin, issue=8))
+    assert len(builds.calls) == 1 and first.environment.built and not again.environment.built
+    assert again.environment.tag == first.environment.tag
+    _commit(origin, {"app.py": "print('changed')\n"})  # outside .odin/: same image
+    third = await sandbox(runner, tmp_path).create(spec(origin, issue=9))
+    assert len(builds.calls) == 1 and third.environment.tag == first.environment.tag
+    _commit(origin, {".odin/checks.toml": ODIN_CHECKS + 'lint = "ruff check ."\n'})  # any .odin change: new tag
+    fourth = await sandbox(runner, tmp_path).create(spec(origin, issue=10))
+    assert len(builds.calls) == 2 and fourth.environment.tag != first.environment.tag and fourth.environment.built
+    assert fourth.environment.checks == {"tests": "pytest -q", "lint": "ruff check ."}
+
+
+def test_environment_tag_covers_everything_that_changes_the_build() -> None:
+    def tag(url: str = "https://github.com/acme/a.git", tree: str = "1" * 40, dockerfile: str = "Dockerfile",
+            pull: bool = True) -> str:  # fmt: skip
+        return environment_tag("odin-sandbox-env", url, tree, dockerfile=dockerfile, pull=pull)
+
+    a = tag()
+    assert a.startswith("odin-sandbox-env:") and len(a.split(":")[1]) == 64 and a == tag()
+    others = {tag(url="https://github.com/acme/b.git"), tag(tree="2" * 40), tag(dockerfile="Containerfile"),
+              tag(pull=False)}  # fmt: skip
+    assert a not in others and len(others) == 4
+
+
+@pytest.mark.parametrize("pull", [True, False])
+async def test_build_pulls_base_images_unless_turned_off(origin: Path, tmp_path: Path, pull: bool) -> None:
+    """Lead decision (F9): ``--pull`` on a cache miss by default, so a ``FROM`` never resolves to an
+    image only this host has (another repository's env image, Odin's proxy or gateway)."""
+    builds = Builds()
+    env_cfg = dataclasses.replace(CONFIG.environment, pull=pull)
+    await sandbox(FakeRunner(handler=builds.handler), tmp_path, environment=env_cfg).create(spec(origin))
+    ((argv, _),) = builds.calls
+    assert ("--pull" in argv) is pull and argv.index("--") > (argv.index("--pull") if pull else 0)
+
+
+def _commit_raw_name(repo: Path, name: bytes) -> None:
+    """Commit a file named with raw bytes, through the index only (macOS file systems refuse a
+    non-UTF-8 name on disk)."""
+    blob = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=repo, input=b"x", check=True,
+                          capture_output=True).stdout.decode().strip()  # fmt: skip
+    subprocess.run(["git", "update-index", "--index-info"], cwd=repo, check=True, capture_output=True,
+                   input=b"100644 " + blob.encode() + b"\t" + name + b"\n")  # fmt: skip
+    _git(repo, "commit", "-q", "-m", "raw name")
+
+
+async def test_non_utf8_file_name_in_odin_dir_is_invalid(origin: Path, tmp_path: Path) -> None:
+    """QA-10 F15: names are decoded strictly; git stores raw bytes."""
+    _commit_raw_name(origin, b".odin/caf\xe9.txt")
+    builds = Builds()
+    with pytest.raises(RepoEnvironmentError, match="not UTF-8") as exc:
+        await sandbox(FakeRunner(handler=builds.handler), tmp_path).create(spec(origin))
+    assert exc.value.kind == "invalid" and builds.calls == []
+
+
+async def test_unwritable_context_file_is_invalid_not_a_crash(
+    origin: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """QA-10 F15: a path the host can't write (case clash, name too long) is the repository's problem."""
+    from odin.sandbox import environment as env_mod
+
+    def refuse(*_: Any) -> None:
+        raise OSError(36, "File name too long")
+
+    monkeypatch.setattr(env_mod, "_write_new", refuse)
+    builds = Builds()
+    with pytest.raises(RepoEnvironmentError, match="can't write") as exc:
+        await sandbox(FakeRunner(handler=builds.handler), tmp_path).create(spec(origin))
+    assert exc.value.kind == "invalid" and builds.calls == []
+    assert list((tmp_path / "staging").iterdir()) == []
+
+
+async def test_concurrent_creates_build_one_tag_once(origin: Path, tmp_path: Path) -> None:
+    builds = Builds()
+    runner = FakeRunner(handler=builds.handler)
+    original = runner.run
+    active = 0
+    overlap = False
+
+    async def run(argv: Sequence[str], **kw: Any) -> ProcResult:
+        nonlocal active, overlap
+        if argv[1:2] == ["build"]:
+            active += 1
+            overlap = overlap or active > 1
+            await asyncio.sleep(0.05)
+            active -= 1
+        return await original(argv, **kw)
+
+    runner.run = run  # type: ignore[method-assign]
+    sb = sandbox(runner, tmp_path)
+    a, b = await asyncio.gather(sb.create(spec(origin)), sb.create(spec(origin, issue=8)))
+    assert len(builds.calls) == 1 and not overlap
+    assert {a.environment.built, b.environment.built} == {True, False}
+
+
+async def test_build_failure_is_the_repositorys_problem_with_a_scrubbed_log(origin: Path, tmp_path: Path) -> None:
+    builds = Builds(fail=ok(b"#5 RUN make\n", code=1, stderr=f"\x1b[31mtoken {TOKEN} leaked\nERROR: failed\n".encode()))
+    runner = FakeRunner(handler=builds.handler)
+    with pytest.raises(RepoEnvironmentError) as exc:
+        await sandbox(runner, tmp_path).create(spec(origin))
+    err = exc.value
+    assert err.kind == "build_failed" and err.transient is False
+    assert err.reason == "the Docker build failed (exit code 1)"
+    assert "ERROR: failed" in err.log_tail and TOKEN not in err.log_tail and "\x1b" not in err.log_tail
+    assert err.image.startswith("odin-sandbox-env:")
+    assert [c for c in runner.docker("create") if "odin-task-42-v3" in c.argv] == []  # nothing created
+    assert list((tmp_path / "staging").iterdir()) == []
+
+
+async def test_build_timeout_is_a_build_failure(origin: Path, tmp_path: Path) -> None:
+    builds = Builds(fail=ok(timed_out=True))
+    with pytest.raises(RepoEnvironmentError) as exc:
+        await sandbox(FakeRunner(handler=builds.handler), tmp_path, environment=dataclasses.replace(
+            CONFIG.environment, build_timeout_seconds=120)).create(spec(origin))  # fmt: skip
+    assert exc.value.kind == "build_failed" and exc.value.reason == "the Docker build did not finish within 2 minutes"
+
+
+@pytest.mark.parametrize(
+    ("change", "problem"),
+    [
+        ({".odin/Dockerfile": None}, "`.odin/Dockerfile` is missing"),
+        ({".odin/checks.toml": None}, "`.odin/checks.toml` is missing"),
+        ({".odin/Dockerfile": None, ".odin/checks.toml": None}, "`.odin/Dockerfile` is missing"),
+        ({".odin/Dockerfile": "  \n"}, "`.odin/Dockerfile` is empty"),
+        ({".odin/checks.toml": 'install = "x"\n'}, "`.odin/checks.toml` is invalid: it needs a [checks] table"),
+        ({".odin/checks.toml": "[checks\n"}, "`.odin/checks.toml` is invalid: it is not valid TOML"),
+    ],
+)
+async def test_missing_or_invalid_files_are_refused_before_any_container(
+    origin: Path, tmp_path: Path, change: dict[str, str | None], problem: str
+) -> None:
+    _commit(origin, change)
+    builds = Builds()
+    runner = FakeRunner(handler=builds.handler)
+    with pytest.raises(RepoEnvironmentError) as exc:
+        await sandbox(runner, tmp_path).create(spec(origin))
+    assert exc.value.kind == "invalid" and any(p.startswith(problem) for p in exc.value.problems)
+    assert builds.calls == [] and runner.docker("create") == []
+
+
+async def test_symlink_or_oversized_odin_dir_is_refused(origin: Path, tmp_path: Path) -> None:
+    os.symlink("/etc/passwd", origin / ".odin" / "passwd")
+    _commit(origin, {})
+    with pytest.raises(RepoEnvironmentError, match="only regular files"):
+        await sandbox(FakeRunner(), tmp_path).create(spec(origin))
+    (origin / ".odin" / "passwd").unlink()
+    _commit(origin, {".odin/big.bin": "x" * 5000})
+    small = dataclasses.replace(CONFIG.environment, context_max_bytes=4096)
+    with pytest.raises(RepoEnvironmentError, match="larger than 4096 bytes in all"):
+        await sandbox(FakeRunner(), tmp_path, environment=small).create(spec(origin))
+
+
+async def test_a_foreign_image_with_the_tag_is_never_used_or_rebuilt(origin: Path, tmp_path: Path) -> None:
+    def foreign(call: Call) -> ProcResult | None:
+        if call.argv[1:3] == ["image", "inspect"] and any(".Config.Labels" in a for a in call.argv):
+            return ok(f"{IMAGE_ID}\t\n".encode())
+        return None
+
+    runner = FakeRunner(handler=foreign)
+    with pytest.raises(SandboxInfraError, match=r"not labelled odin\.env") as exc:
+        await sandbox(runner, tmp_path).create(spec(origin))
+    assert exc.value.transient is False and runner.docker("build") == []
 
 
 def test_container_name_validation() -> None:
@@ -1325,8 +1370,9 @@ def test_sandbox_settings_bounds() -> None:
                 {"sandbox_git_base_url": "https://u:p@github.com"}]:  # fmt: skip
         with pytest.raises(ValidationError):
             Settings(**bad)
-    for bad in [{"sandbox_image_node": "--privileged"}, {"sandbox_workspace_dir": "/"},
-                {"sandbox_workspace_dir": "rel"}, {"sandbox_label_prefix": "Odin"}]:  # fmt: skip
+    for bad in [{"sandbox_env_image": "--privileged"}, {"sandbox_build_timeout_seconds": 0},
+                {"sandbox_workspace_dir": "/"}, {"sandbox_workspace_dir": "rel"},
+                {"sandbox_label_prefix": "Odin"}]:  # fmt: skip
         with pytest.raises(ValidationError):
             Settings(**bad)
     cfg = SandboxConfig.from_settings(Settings(sandbox_memory="512m", sandbox_uid=2000, sandbox_gid=3000))
@@ -1413,33 +1459,23 @@ async def test_subprocess_runner_tail_and_timeout() -> None:
 # ---------------------------------------------------------------------------------------------
 
 
-async def test_repository_api_accepts_sandbox_overrides(client: AsyncClient) -> None:
-    body = {"full_name": "acme/app", "sandbox_image": "node:24-trixie", "install_command": " pnpm i ",
-            "test_command": "pnpm test"}  # fmt: skip
-    resp = await client.post("/api/repositories", json=body, headers=AUTH)
+async def test_repository_api_has_no_sandbox_overrides(client: AsyncClient) -> None:
+    """Decision 31: the image and install/test commands come from the repository's own files."""
+    resp = await client.post("/api/repositories", json={"full_name": "acme/app"}, headers=AUTH)
     assert resp.status_code == 201, resp.text
     out = resp.json()
-    assert (out["sandbox_image"], out["install_command"], out["test_command"]) == (
-        "node:24-trixie",
-        "pnpm i",
-        "pnpm test",
-    )
-    plain = (await client.post("/api/repositories", json={"full_name": "acme/plain"}, headers=AUTH)).json()
-    assert plain["sandbox_image"] is None and plain["test_command"] is None
-
-
-@pytest.mark.parametrize(
-    "bad",
-    [{"sandbox_image": "--privileged"}, {"sandbox_image": "a b"}, {"test_command": "x\u0000y"},
-     {"install_command": "x" * 4001}],
-)  # fmt: skip
-async def test_repository_api_rejects_bad_overrides(client: AsyncClient, bad: dict[str, str]) -> None:
-    resp = await client.post("/api/repositories", json={"full_name": "acme/bad", **bad}, headers=AUTH)
-    assert resp.status_code == 422
+    assert not {"sandbox_image", "install_command", "test_command"} & set(out)
+    for field_name in ("sandbox_image", "install_command", "test_command"):
+        r = await client.patch(f"/api/repositories/{out['id']}", json={field_name: "x"}, headers=AUTH)
+        assert r.status_code == 422, field_name
+        # QA-10 F10: creating with a removed override is refused too, not silently ignored.
+        r = await client.post("/api/repositories", json={"full_name": f"acme/{field_name}", field_name: "x"},
+                              headers=AUTH)  # fmt: skip
+        assert r.status_code == 422, field_name
 
 
 async def test_repository_api_requires_token(client: AsyncClient) -> None:
-    resp = await client.post("/api/repositories", json={"full_name": "acme/x", "test_command": "id"})
+    resp = await client.post("/api/repositories", json={"full_name": "acme/x"})
     assert resp.status_code == 401
 
 

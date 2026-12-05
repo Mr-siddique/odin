@@ -4,8 +4,10 @@ they reach the public internet), so the default run excludes them; run them with
 ``uv run pytest -q -m "docker or online"``. Skipped unless ``docker info`` succeeds. The first run
 builds the proxy image (``odin-sandbox-proxy:trixie``, needs Debian's apt mirrors) if it is missing.
 
-They use one small image (``buildpack-deps:trixie-scm``: git + curl, no compilers) as a
-repository override, so only that image is pulled. Override with ``ODIN_TEST_SANDBOX_IMAGE``.
+Every fixture repository declares its sandbox (decision 31): ``.odin/Dockerfile`` is ``FROM`` one
+small image (``buildpack-deps:trixie-scm``: git + curl, no compilers), so only that image is pulled;
+override it with ``ODIN_TEST_SANDBOX_IMAGE``. The env images Odin builds from it are tagged
+``odintest-sandbox-env:<hash>`` and labelled ``odintest.env=true``; the session removes them.
 """
 
 import asyncio
@@ -24,7 +26,6 @@ from pydantic import SecretStr
 
 from odin.config import Settings
 from odin.sandbox.clone import CloneSource
-from odin.sandbox.detect import SandboxOverrides
 from odin.sandbox.docker import DockerSandbox, DockerWorkspace, SandboxConfig
 from odin.sandbox.errors import SandboxInfraError
 from odin.sandbox.protocols import WorkspaceSpec
@@ -35,6 +36,19 @@ CANARY = "odin-host-canary-" + uuid.uuid4().hex
 # Not the installation's "odin" prefix: tests never touch the real proxy (conftest cleans this one up).
 PREFIX = "odintest"
 PROXY_PREFIX = f"{PREFIX}-sandbox-proxy-"
+ENV_IMAGE = f"{PREFIX}-sandbox-env"
+DEFAULT_CHECKS = {"files": "test -f README.md || test -f f || true"}
+
+
+def write_odin_env(
+    repo: Path, *, checks: dict[str, str] | None = None, install: str = "", dockerfile: str | None = None
+) -> None:
+    """The decision-31 files in a fixture repository's work tree (commit them with the rest)."""
+    (repo / ".odin").mkdir(exist_ok=True)
+    (repo / ".odin" / "Dockerfile").write_text(dockerfile if dockerfile is not None else f"FROM {IMAGE}\n")
+    lines = [f'install = "{install}"', "", "[checks]"] if install else ["[checks]"]
+    lines += [f'{name} = "{command}"' for name, command in (checks or DEFAULT_CHECKS).items()]
+    (repo / ".odin" / "checks.toml").write_text("\n".join(lines) + "\n")
 
 
 def _docker_available() -> bool:
@@ -76,6 +90,7 @@ async def workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIte
     _git(origin, "init", "-q", "-b", "main")
     (origin / "README.md").write_text("hello\n")
     os.symlink("/etc/hostname", origin / "host-link")
+    write_odin_env(origin)
     _git(origin, "add", "-A")
     _git(origin, "commit", "-q", "-m", "init")
     staging = tmp_path / "staging"
@@ -98,6 +113,7 @@ def _sandbox(staging: Path, **overrides: Any) -> DockerSandbox:
             "sandbox_cpus": 1.0,
             "sandbox_pids_limit": 128,
             "sandbox_label_prefix": PREFIX,
+            "sandbox_env_image": ENV_IMAGE,
             **overrides,
         },
     )
@@ -112,7 +128,6 @@ async def _create(origin: Path, staging: Path, **overrides: Any) -> DockerWorksp
             issue_number=5,
             default_branch="main",
             source=CloneSource(url=origin.as_uri(), token=SecretStr(TOKEN)),
-            overrides=SandboxOverrides(image=IMAGE),
         )
     )
 
@@ -460,6 +475,7 @@ async def test_blocked_names_and_manager_rules_alone(tmp_path: Path) -> None:
     origin.mkdir()
     _git(origin, "init", "-q", "-b", "main")
     (origin / "f").write_text("x\n")
+    write_odin_env(origin)
     _git(origin, "add", "-A")
     _git(origin, "commit", "-q", "-m", "init")
     staging = tmp_path / "staging"
@@ -505,6 +521,7 @@ async def test_command_that_kills_its_container_is_not_retried(tmp_path: Path, c
     origin.mkdir()
     _git(origin, "init", "-q", "-b", "main")
     (origin / "f").write_text("x\n")
+    write_odin_env(origin)
     _git(origin, "add", "-A")
     _git(origin, "commit", "-q", "-m", "init")
     staging = tmp_path / "staging"
@@ -517,3 +534,43 @@ async def test_command_that_kills_its_container_is_not_retried(tmp_path: Path, c
         assert "stopped while a command ran" in str(exc.value)
     finally:
         await ws.destroy()
+
+
+async def test_environment_comes_from_the_default_branch_and_is_cached(tmp_path: Path) -> None:
+    """Decision 31 against real Docker: the image is built from the default branch's ``.odin/``
+    only; the working branch's edits to the Dockerfile or checks are ignored; a second sandbox
+    reuses the image (same content hash) and the image carries Odin's label."""
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    _git(origin, "init", "-q", "-b", "main")
+    (origin / "README.md").write_text("hello\n")
+    marker = uuid.uuid4().hex  # unique content, so this test builds its own image
+    write_odin_env(origin, dockerfile=f"FROM {IMAGE}\nCOPY marker.txt /odin-env-marker\n")
+    (origin / ".odin" / "marker.txt").write_text(f"default {marker}\n")
+    _git(origin, "add", "-A")
+    _git(origin, "commit", "-q", "-m", "init")
+    _git(origin, "checkout", "-q", "-b", "odin/issue-5")
+    write_odin_env(origin, checks={"tests": "true"}, dockerfile=f"FROM {IMAGE}\nRUN echo branch > /odin-env-marker\n")
+    (origin / ".odin" / "marker.txt").write_text("branch\n")
+    _git(origin, "commit", "-q", "-am", "the agent's branch edits the environment")
+    _git(origin, "checkout", "-q", "main")
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    first = await _create(origin, staging)
+    try:
+        assert first.environment.built and first.environment.checks == DEFAULT_CHECKS
+        res = await first.exec("cat /odin-env-marker; git rev-parse --abbrev-ref HEAD")
+        assert res.stdout.splitlines() == [f"default {marker}", "odin/issue-5"], res.stderr
+        label = subprocess.run(
+            ["docker", "image", "inspect", "--format", f'{{{{index .Config.Labels "{PREFIX}.env"}}}}',
+             first.environment.tag],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()  # fmt: skip
+        assert label == "true"
+    finally:
+        await first.destroy()
+    second = await _create(origin, staging)
+    try:
+        assert not second.environment.built and second.environment.tag == first.environment.tag
+    finally:
+        await second.destroy()

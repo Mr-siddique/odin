@@ -137,26 +137,27 @@ def _precheck(task: Task, loop: LoopContext) -> tuple[str, dict[str, Any]] | Non
 async def _run(ctx: AgentRun) -> AgentOutcome:
     ws, settings, task, loop = ctx.ws, ctx.settings, ctx.task, ctx.loop
     try:
-        checks = resolve_checks(task.repository.checks, settings.qa_checks, ws.profile.test_command)
+        checks = resolve_checks(task.repository.checks, ws.environment.checks)
     except ValueError as exc:
         # QA refused them already (it cannot have approved with them); the reviewer gets none to run.
         log.warning("review.invalid_repository_checks", task_id=task.id, error=str(exc))
         checks = {}
     binary = await ctx.deps.installer.install(ws)
     install_exit: int | None = None
-    if ws.profile.install_command:
+    install = ws.environment.install_command
+    if install:
         # Zero tokens: dependencies ready for the checks the reviewer may run. Not a verdict (QA's
         # step judged the install on this commit); its exit code is recorded and told to the reviewer.
-        res = await ws.exec(ws.profile.install_command, timeout=settings.sandbox_exec_timeout_seconds)
+        res = await ws.exec(install, timeout=settings.sandbox_exec_timeout_seconds)
         install_exit = res.exit_code
     rules = review_system_prompt(
         repository=task.repository.full_name, branch=ws.branch, sha=ws.head_sha, base_sha=ws.base_sha,
         agent_docs=ctx.docs, workspace=settings.sandbox_workspace_dir,
-        install_command=ws.profile.install_command, install_exit_code=install_exit,
+        has_install=bool(install), install_exit_code=install_exit,
     )  # fmt: skip
     prompt = review_user_prompt(
         ctx.snapshot, task.validated_requirements, settings, checks=checks, developer_summary=loop.developer_summary,
-        qa_report=loop.qa_report, prior=loop.open_findings + loop.standing_disputes,
+        qa_report=loop.qa_report, prior=loop.open_findings + loop.standing_disputes, install_command=install,
     )  # fmt: skip
     outcome = ctx.outcomes(payload={"install_exit_code": install_exit})
     return await ctx.agent(binary=binary, rules=rules, prompt=prompt, outcome=outcome)

@@ -29,7 +29,7 @@ def check_budget_comment_template(template: str) -> str:
 
 
 def render_budget_comment(template: str, *, spent_usd: float, budget_usd: float, label: str) -> str:
-    """``label`` must already be a safe code span (``orchestrator.context.code_span``)."""
+    """``label`` must already be a safe code span (``orchestrator.comments.code_span``)."""
     return template.format(spent=f"{spent_usd:.2f}", budget=f"{budget_usd:.2f}", label=label)
 
 

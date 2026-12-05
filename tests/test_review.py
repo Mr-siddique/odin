@@ -504,12 +504,13 @@ def test_reviewer_prompt_keeps_agent_text_inside_its_tags(settings: Settings) ->
 
 def test_reviewer_system_prompt_holds_no_issue_or_agent_text() -> None:
     rules = review_system_prompt(repository="acme/shop", branch="odin/issue-7", sha=HEAD, base_sha=dev.BASE,
-                                 agent_docs=["CLAUDE.md"], workspace="/workspace", install_command="uv sync",
+                                 agent_docs=["CLAUDE.md"], workspace="/workspace", has_install=True,
                                  install_exit_code=0)  # fmt: skip
     assert "Fix the total" not in rules and "untrusted_issue>" not in rules
     assert "Do not trust the developer's or QA's claims blindly" in rules and "new_evidence" in rules
     assert f"starts with `{REVIEW_ID_PREFIX}`" in rules and "security" in rules and "missing tests" in rules
-    assert "install command (`uv sync`) in this container; it succeeded (exit code 0)" in rules
+    assert "install command (in the <install_command> block) in this container; it succeeded (exit code 0)" in rules
+    assert "uv sync" not in rules
 
 
 @pytest.mark.parametrize(
@@ -517,7 +518,7 @@ def test_reviewer_system_prompt_holds_no_issue_or_agent_text() -> None:
     [
         ("uv sync", 2, "it failed (exit code 2), so the checks may fail for reasons outside the code"),
         ("uv sync", None, "it failed (exit code None)"),
-        (None, None, "There is no install command configured or detected"),
+        (None, None, "This repository's checks file declares no install command"),
     ],
 )
 def test_reviewer_is_told_the_install_result_and_where_environment_failures_go(
@@ -526,7 +527,7 @@ def test_reviewer_is_told_the_install_result_and_where_environment_failures_go(
     """L5: the reviewer knows whether Odin's install worked, and that environment failures go under
     ``environment_problems``, not into blocking findings."""
     rules = review_system_prompt(repository="acme/shop", branch="odin/issue-7", sha=HEAD, base_sha=dev.BASE,
-                                 agent_docs=[], workspace="/workspace", install_command=command,
+                                 agent_docs=[], workspace="/workspace", has_install=command is not None,
                                  install_exit_code=code)  # fmt: skip
     assert expected in rules
     assert "goes under `environment_problems`, never into a blocking finding" in rules

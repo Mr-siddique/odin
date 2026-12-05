@@ -1,6 +1,7 @@
 """Thin GitHub REST client. Everything else depends on the ``GitHubGateway`` protocol so
 tests can use a fake and the transport (REST, GraphQL, App auth) can change freely."""
 
+import base64
 from collections.abc import AsyncGenerator, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -67,6 +68,36 @@ class RepoFile:
     path: str
     configured: str
     size: int
+
+
+@dataclass(frozen=True)
+class RepoBlob:
+    """A regular file read from a repository (decision 31): its size and its bytes (``content`` is
+    None when it is larger than the caller's cap: not downloaded)."""
+
+    size: int
+    content: bytes | None
+
+
+def blob_from_contents(path: str, data: Any, max_bytes: int) -> RepoBlob | None:
+    """GitHub's contents-API JSON for one path as a ``RepoBlob``; None unless it is a regular file at
+    exactly ``path`` (a directory listing, a symlink, a submodule, or a symlink GitHub resolved to
+    another file). Pure, so the test fake shares it with ``GitHubClient``."""
+    if not isinstance(data, dict) or data.get("type") != "file" or data.get("path") != path:
+        return None
+    size = data.get("size")
+    if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+        return None
+    if size > max_bytes:
+        return RepoBlob(size, None)
+    raw = data.get("content")
+    if data.get("encoding") != "base64" or not isinstance(raw, str):
+        return RepoBlob(size, None)
+    try:
+        content = base64.b64decode(raw, validate=False)
+    except ValueError:
+        return RepoBlob(size, None)
+    return RepoBlob(size, content) if len(content) == size else RepoBlob(size, None)
 
 
 def split_doc_path(path: str) -> tuple[str, str]:
@@ -164,6 +195,12 @@ class GitHubGateway(Protocol):
 
         Directories match exactly, file names case-insensitively. A missing subdirectory means
         its paths are absent; any other error (including on the root) is raised."""
+        ...
+
+    async def read_file(self, repo_full_name: str, path: str, *, ref: str, max_bytes: int) -> RepoBlob | None:
+        """The regular file at ``path`` on branch ``ref`` (decision 31: the default branch), None if it
+        does not exist or is not a regular file. Its content is not downloaded beyond ``max_bytes``
+        (``RepoBlob.content`` None). Other errors are raised (``classify_response``)."""
         ...
 
     async def git_token(self) -> SecretStr:
@@ -377,6 +414,18 @@ class GitHubClient:
         data = resp.json()
         sha = (data.get("object") or {}).get("sha") if isinstance(data, dict) else None
         return sha if isinstance(sha, str) else None
+
+    async def read_file(self, repo_full_name: str, path: str, *, ref: str, max_bytes: int) -> RepoBlob | None:
+        """``GET /repos/{repo}/contents/{path}?ref=<ref>`` (base64 content for files up to 1 MB). A 404
+        means missing; any other error is raised as ``httpx.HTTPStatusError``."""
+        quoted = "/".join(quote(seg, safe="") for seg in path.split("/"))
+        try:
+            resp = await self._request("GET", f"/repos/{repo_full_name}/contents/{quoted}", params={"ref": ref})
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 404:
+                return None
+            raise
+        return blob_from_contents(path, resp.json(), max_bytes)
 
     async def find_agent_docs(self, repo_full_name: str, paths: Sequence[str], *, min_bytes: int = 1) -> list[RepoFile]:
         """One contents-API listing per directory holding a configured path (the root always first),

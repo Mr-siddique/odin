@@ -20,7 +20,6 @@ is deleted; the host must never run git on anything a container has touched (ADR
 import base64
 import os
 import re
-import stat
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -98,7 +97,6 @@ class CloneResult:
     resumed: bool
     base_sha: str  # head of the default branch at clone time
     head_sha: str  # HEAD of the checked-out branch
-    root_entries: tuple[str, ...]
 
 
 def _auth_header(token: str) -> str:
@@ -150,10 +148,14 @@ class HostGit:
         self.git = git
         self.timeout = timeout
 
-    async def run(self, args: Sequence[str], *, env: Mapping[str, str], cwd: Path | None = None) -> ProcResult:
+    async def run(
+        self, args: Sequence[str], *, env: Mapping[str, str], cwd: Path | None = None, output_limit: int | None = None
+    ) -> ProcResult:
         argv = [self.git, *_SAFE_GIT_CONFIG, *args]
         try:
-            return await self.runner.run(argv, env=env, timeout=self.timeout, cwd=cwd)
+            if output_limit is None:
+                return await self.runner.run(argv, env=env, timeout=self.timeout, cwd=cwd)
+            return await self.runner.run(argv, env=env, timeout=self.timeout, cwd=cwd, output_limit=output_limit)
         except (FileNotFoundError, PermissionError) as exc:
             raise SandboxInfraError(f"cannot run git on the host: {type(exc).__name__}") from exc
 
@@ -222,7 +224,6 @@ async def clone_repository(
         resumed=resumed,
         base_sha=base_sha,
         head_sha=head_sha,
-        root_entries=tuple(sorted(os.listdir(dest))),
     )
 
 
@@ -232,22 +233,3 @@ def _check_no_credentials(dest: Path, token: SecretStr | None) -> None:
     leaked = bool(secret) and (secret in config or _auth_header(secret).split()[-1] in config)
     if leaked or "extraheader" in config.lower() or "x-access-token" in config:
         raise SandboxSecurityError("credential found in .git/config after clone")
-
-
-def read_root_file(root: Path, name: str, limit: int) -> bytes | None:
-    """Read ``root/name`` from the pristine clone if it is a regular file of at most ``limit``
-    bytes. Symlinks are refused (``O_NOFOLLOW``): a repo could point one at a host file."""
-    if "/" in name or name in {"", ".", ".."}:
-        raise ValueError("name must be a single path component")
-    try:
-        fd = os.open(root / name, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
-    except OSError:
-        return None
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_size > limit:
-            return None
-        with os.fdopen(fd, "rb", closefd=False) as f:
-            return f.read(limit + 1)[: limit + 1] or None
-    finally:
-        os.close(fd)

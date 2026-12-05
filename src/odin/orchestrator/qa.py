@@ -11,8 +11,9 @@ Flow of ``run_qa`` (state QA_IN_PROGRESS; caller commits):
    run's LLM gateway (budget = what is left). The branch missing is transient (retried by the
    worker, nothing spent); its head not being the commit the developer pushed (``task.head_sha``)
    is ``branch_moved``: failed comment + BLOCKED before any agent (G2, someone else pushed);
-   - the checks (``domain.qa.resolve_checks``: repository ``checks``, ``ODIN_QA_CHECKS``, the
-     stack's test command); none at all: comment + BLOCKED (QA never approves on zero checks);
+   - the checks (``domain.qa.resolve_checks``: the operator's repository ``checks``, else the
+     default branch's ``.odin/checks.toml``, decision 31); none (invalid operator checks): comment +
+     BLOCKED (QA never approves on zero checks); the install command is ``checks.toml``'s;
    - Odin runs the install command and every check itself (zero tokens, decision 25) **before**
      the agent, on the clean checkout: nothing the agent does can change those results;
    - the git state is recorded, ``qa.agent_started`` is saved (decision 22: from here on QA's
@@ -78,8 +79,7 @@ from odin.orchestrator.agent_run import (
     progress_line,
     run_agent_step,
 )
-from odin.orchestrator.comments import CLARIFICATION_MARKER
-from odin.orchestrator.context import code_span
+from odin.orchestrator.comments import CLARIFICATION_MARKER, code_span
 from odin.orchestrator.develop import DeveloperDeps
 from odin.sandbox.protocols import ExecResult, Workspace
 from odin.services.checkpoints import Checkpoint
@@ -124,7 +124,7 @@ async def run_qa(
 async def _run(ctx: AgentRun) -> AgentOutcome:
     ws, settings, task, loop = ctx.ws, ctx.settings, ctx.task, ctx.loop
     try:
-        checks = resolve_checks(task.repository.checks, settings.qa_checks, ws.profile.test_command)
+        checks = resolve_checks(task.repository.checks, ws.environment.checks)
     except ValueError as exc:
         log.warning("qa.invalid_repository_checks", task_id=task.id, error=str(exc))
         checks = {}
@@ -148,7 +148,7 @@ async def run_checks(ws: Workspace, settings: Settings, checks: Mapping[str, str
     before any agent touches the sandbox. Output kept as a cleaned tail."""
     runs: list[CheckRun] = []
     limit = settings.qa_output_tail_chars
-    install = ws.profile.install_command
+    install = ws.environment.install_command
     if install:
         res = await ws.exec(install, timeout=settings.sandbox_exec_timeout_seconds)
         if not res.ok:
@@ -182,7 +182,7 @@ async def _finish(
         body = f"{CLARIFICATION_MARKER}\n" + render_no_checks(settings.no_checks_comment_template(), label=label)
         await post_comment(session, task, github, settings, claimed_version, body, "qa_no_checks")
         record_event(session, task, "qa.no_checks", payload)
-        await transition(session, task, TaskState.BLOCKED, "QA: no checks configured or detected")
+        await transition(session, task, TaskState.BLOCKED, "QA: no valid checks configured")
         return
 
     report = QAReport.model_validate(outcome.report)

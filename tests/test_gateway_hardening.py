@@ -605,14 +605,14 @@ async def test_repository_patch_updates_overrides(client: AsyncClient) -> None:
     auth = {"Authorization": f"Bearer {API_TOKEN}"}
     created = (await client.post("/api/repositories", json={"full_name": "acme/p"}, headers=auth)).json()
     url = f"/api/repositories/{created['id']}"
-    r = await client.patch(url, json={"budget_usd": 3.5, "test_command": "  make test  "}, headers=auth)
-    assert r.status_code == 200 and r.json()["budget_usd"] == 3.5 and r.json()["test_command"] == "make test"
+    r = await client.patch(url, json={"budget_usd": 3.5, "checks": {"tests": "  make test  "}}, headers=auth)
+    assert r.status_code == 200 and r.json()["budget_usd"] == 3.5 and r.json()["checks"] == {"tests": "make test"}
     assert r.json()["trigger_label"] == "agent" and r.json()["full_name"] == "acme/p"
-    r = await client.patch(url, json={"sandbox_image": "python:3.12-trixie", "trigger_label": " odin "}, headers=auth)
-    assert r.status_code == 200 and r.json()["sandbox_image"] == "python:3.12-trixie"
+    r = await client.patch(url, json={"trigger_label": " odin "}, headers=auth)
+    assert r.status_code == 200 and r.json()["checks"] == {"tests": "make test"}  # untouched
     assert r.json()["trigger_label"] == "odin" and r.json()["budget_usd"] == 3.5  # untouched
-    r = await client.patch(url, json={"budget_usd": None, "test_command": None}, headers=auth)
-    assert r.status_code == 200 and r.json()["budget_usd"] is None and r.json()["test_command"] is None
+    r = await client.patch(url, json={"budget_usd": None, "checks": None}, headers=auth)
+    assert r.status_code == 200 and r.json()["budget_usd"] is None and not r.json()["checks"]
     listed = (await client.get("/api/repositories", headers=auth)).json()
     assert next(x for x in listed if x["id"] == created["id"])["trigger_label"] == "odin"
 
@@ -622,8 +622,8 @@ async def test_repository_patch_updates_overrides(client: AsyncClient) -> None:
     [
         {"budget_usd": -1},
         {"budget_usd": 10_001},
-        {"sandbox_image": "not an image!"},
-        {"install_command": "a\u0000b"},
+        {"sandbox_image": "python:3.12"},  # removed field (ADR-0021)
+        {"checks": {"install": "make deps"}},
         {"trigger_label": None},
         {"trigger_label": ""},
         {"trigger_label": "x" * 51},

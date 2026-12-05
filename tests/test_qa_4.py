@@ -26,11 +26,11 @@ from pydantic import SecretStr, ValidationError
 
 from odin.config import Settings
 from odin.sandbox.clone import CloneSource
-from odin.sandbox.detect import SandboxOverrides
 from odin.sandbox.docker import DockerSandbox, DockerWorkspace, SandboxConfig
-from odin.sandbox.errors import SandboxError, SandboxInfraError
+from odin.sandbox.errors import RepoEnvironmentError, SandboxError, SandboxInfraError
 from odin.sandbox.process import ProcResult, SubprocessRunner, docker_env
 from odin.sandbox.protocols import WorkspaceSpec
+from tests.test_sandbox_docker import ENV_IMAGE, write_odin_env
 
 IMAGE = os.environ.get("ODIN_TEST_SANDBOX_IMAGE", "buildpack-deps:trixie-scm")
 BASE = Settings(_env_file=None)  # type: ignore[call-arg]
@@ -76,6 +76,7 @@ def origin(tmp_path: Path) -> Path:
     _git(repo, "init", "-q", "-b", "main")
     (repo / "README.md").write_text("hello\n")
     os.symlink("/dev/zero", repo / "zero")
+    write_odin_env(repo)
     _git(repo, "add", "-A")
     _git(repo, "commit", "-q", "-m", "init")
     return repo
@@ -88,7 +89,6 @@ def _spec(origin: Path, **kw: Any) -> WorkspaceSpec:
         issue_number=3,
         default_branch="main",
         source=CloneSource(url=origin.as_uri(), token=SecretStr("ghs_" + "Q" * 36)),
-        overrides=SandboxOverrides(image=IMAGE),
         **kw,
     )
 
@@ -127,6 +127,8 @@ class FakeRunner:
             return _res(code=1, stderr=b"Error: No such object")
         if argv[1] == "inspect":
             return _res(b"true\n")
+        if argv[1:3] == ["image", "inspect"] and any(".Config.Labels" in a for a in argv):
+            return _res(b"sha256:" + b"0" * 64 + b"\ttrue\n")  # the repository's env image, built by Odin
         if argv[1:3] == ["image", "inspect"]:
             return _res(b"sha256:" + b"0" * 64 + b"\n")
         return _res()
@@ -218,7 +220,7 @@ async def _docker_ws(origin: Path, tmp_path: Path, **settings: Any) -> DockerWor
         sandbox_tmp_dir=str(staging),
         sandbox_memory="256m",
         sandbox_cpus=1.0,
-        **{"sandbox_pids_limit": 128, "sandbox_label_prefix": "odintest", **settings},
+        **{"sandbox_pids_limit": 128, "sandbox_label_prefix": "odintest", "sandbox_env_image": ENV_IMAGE, **settings},
     )
     sb = DockerSandbox(SandboxConfig.from_settings(s), worker_id="pytest-qa4")
     return await sb.create(_spec(origin, task_id=999_997, run_id="q" + uuid.uuid4().hex[:12]))
@@ -353,20 +355,23 @@ async def test_sandboxes_are_isolated_from_each_other(ws: DockerWorkspace, origi
 
 @needs_docker
 async def test_partial_create_failure_leaves_nothing(origin: Path, tmp_path: Path) -> None:
+    """Decision 31: a Dockerfile whose base image can't be pulled is a build failure (the repository's
+    problem: comment + BLOCKED upstream), with the build log's end, and nothing is left behind."""
     staging = tmp_path / "staging"
     staging.mkdir()
     s = Settings(  # type: ignore[call-arg]
-        _env_file=None, sandbox_tmp_dir=str(staging), sandbox_create_timeout_seconds=60, sandbox_label_prefix="odintest"
-    )
+        _env_file=None, sandbox_tmp_dir=str(staging), sandbox_create_timeout_seconds=60,
+        sandbox_label_prefix="odintest", sandbox_env_image=ENV_IMAGE, sandbox_build_timeout_seconds=120,
+    )  # fmt: skip
     sb = DockerSandbox(SandboxConfig.from_settings(s), worker_id="pytest-qa4")
-    spec = dataclasses.replace(
-        _spec(origin, task_id=999_996, run_id="q" + uuid.uuid4().hex[:12]),
-        # A registry on 127.0.0.1:1 refuses the connection at once: a real pull failure without
-        # the ~30 s i/o timeout that "localhost:1" (IPv6 first) costs on Docker Desktop.
-        overrides=SandboxOverrides(image="127.0.0.1:1/odin-qa4-nonexistent:1"),
-    )
-    with pytest.raises(SandboxInfraError):
+    # A registry on 127.0.0.1:1 refuses the connection at once: a real pull failure without
+    # the ~30 s i/o timeout that "localhost:1" (IPv6 first) costs on Docker Desktop.
+    write_odin_env(origin, dockerfile="FROM 127.0.0.1:1/odin-qa4-nonexistent:1\n")
+    _git(origin, "commit", "-q", "-am", "unbuildable")
+    spec = _spec(origin, task_id=999_996, run_id="q" + uuid.uuid4().hex[:12])
+    with pytest.raises(RepoEnvironmentError) as exc:
         await sb.create(spec)
+    assert exc.value.kind == "build_failed" and "odin-qa4-nonexistent" in exc.value.log_tail
     name = sb.config.container_name(spec.task_id, spec.run_id)
     assert subprocess.run(["docker", "inspect", name], capture_output=True).returncode != 0
     assert list(staging.iterdir()) == []

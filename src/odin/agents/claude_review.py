@@ -29,6 +29,7 @@ from odin.github.client import IssueSnapshot
 # The reviewer's report. Removed before the run: only this run's file counts.
 REVIEW_REPORT_FILE = f"{RUN_DIR}/review-report.json"
 QA_SUMMARY_TAG = "qa_summary"
+INSTALL_TAG = "install_command"
 
 _REPORT_EXAMPLE = {
     "commit_sha": "<the commit sha Odin gave you>",
@@ -52,20 +53,24 @@ _REPORT_EXAMPLE = {
 
 def review_system_prompt(
     *, repository: str, branch: str, sha: str, base_sha: str, agent_docs: Sequence[str], workspace: str,
-    install_command: str | None, install_exit_code: int | None,
+    has_install: bool, install_exit_code: int | None,
 ) -> str:  # fmt: skip
     """Odin's rules for the senior reviewer, appended to Claude Code's system prompt. No issue,
-    repository or agent text (operator config, the repository name, doc paths, commit ids and the
-    exit code of Odin's install run only)."""
+    repository-file or agent text: the repository name, doc paths, commit ids, whether an install
+    command exists and its exit code only. The install command itself (the repository's
+    ``checks.toml``, untrusted) is in the user prompt's <install_command> block (R1, G5)."""
     docs = ", ".join(json.dumps(d) for d in agent_docs) if agent_docs else "the repository's CLAUDE.md or AGENTS.md"
-    if not install_command:
-        install = "There is no install command configured or detected for this repository."
+    if not has_install:
+        install = "This repository's checks file declares no install command."
     elif install_exit_code == 0:
-        install = f"Odin ran the install command (`{install_command}`) in this container; it succeeded (exit code 0)."
+        install = (
+            f"Odin ran the install command (in the <{INSTALL_TAG}> block) in this container; it succeeded "
+            "(exit code 0)."
+        )
     else:
         install = (
-            f"Odin ran the install command (`{install_command}`) in this container; it failed (exit code "
-            f"{install_exit_code}), so the checks may fail for reasons outside the code."
+            f"Odin ran the install command (in the <{INSTALL_TAG}> block) in this container; it failed (exit "
+            f"code {install_exit_code}), so the checks may fail for reasons outside the code."
         )
     example = json.dumps(_REPORT_EXAMPLE, indent=1)
     return f"""\
@@ -154,8 +159,10 @@ def review_user_prompt(
     developer_summary: str,
     qa_report: Mapping[str, Any] | None,
     prior: Sequence[PriorFinding],
+    install_command: str | None = None,
 ) -> str:
-    """The review task: requirements, issue (trusted comments only), the configured checks, the
+    """The review task: requirements, issue (trusted comments only), the configured checks and the
+    repository's install command, the
     developer's summary, the latest QA round's summary and the finding history (open findings of
     both sources and disputes that stood, with the developer's answers). Everything agent- or
     issue-written is escaped JSON inside a tag (G5)."""
@@ -168,6 +175,7 @@ def review_user_prompt(
         f"<{REQUIREMENTS_TAG}>\n{requirements_json(requirements)}\n</{REQUIREMENTS_TAG}>\n\n"
         f"<{ISSUE_TAG}>\n{render_issue(issue, settings)}\n</{ISSUE_TAG}>\n\n"
         f"<{CHECKS_TAG}>\n{checks_json}\n</{CHECKS_TAG}>\n\n"
+        f"<{INSTALL_TAG}>\n{escape_json(json.dumps(install_command, ensure_ascii=False))}\n</{INSTALL_TAG}>\n\n"
         f"<{SUMMARY_TAG}>\n{summary_json}\n</{SUMMARY_TAG}>\n\n"
         f"<{QA_SUMMARY_TAG}>\n{qa_json}\n</{QA_SUMMARY_TAG}>\n"
     )

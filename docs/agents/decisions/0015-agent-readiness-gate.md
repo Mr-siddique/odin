@@ -2,6 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-12-03
+- Amended 2026-12-06 ([ADR-0021](0021-repo-declared-sandbox.md)): the gate also reads `.odin/Dockerfile` and `.odin/checks.toml` from the default branch (`GitHubGateway.read_file`, `ref=Repository.default_branch`) and refuses missing or invalid files the same way. A missing guide and missing files share one comment; the `context.not_agent_ready_posted` event gains `environment_problems`. The file check runs even when `ODIN_AGENT_DOCS_REQUIRED=false`.
 
 ## Context
 Product decision 14 (memory.md): a target repository must describe itself for coding agents. The developer agent (chunk 6) reads the repo's agent guide first to work efficiently within the per-task budget (decision 15); without one it would spend tokens rediscovering the project, or guess. The check must cost zero LLM tokens, and Odin is open source, so nothing about it may be hardcoded (decision 16).

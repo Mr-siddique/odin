@@ -55,7 +55,7 @@ from odin.domain.trust import strip_html_comments
 from odin.github.client import IssueComment, IssueSnapshot
 from odin.orchestrator.develop import OUTCOME_CHECKPOINT, DeveloperDeps, PendingOutcome, new_run_id, run_development
 from odin.sandbox.clone import CloneSource, HostGit
-from odin.sandbox.detect import Stack, StackProfile
+from odin.sandbox.environment import RepoEnvironment
 from odin.sandbox.errors import SandboxInfraError, SandboxSecurityError
 from odin.sandbox.gateway import GatewayLedger, GatewayUsage
 from odin.sandbox.process import SubprocessRunner
@@ -123,6 +123,13 @@ class Script:
     ledger_error: Exception | None = None
 
 
+def fake_environment(checks: dict[str, str] | None = None, install: str | None = "uv sync") -> RepoEnvironment:
+    """What the default branch's ``.odin/`` declares (decision 31), as the sandbox hands it over."""
+    return RepoEnvironment(image="sha256:" + "ab" * 32, tag="odintest-sandbox-env:" + "cd" * 32, tree="e" * 40,
+                           install_command=install, checks={"tests": "uv run pytest -q"} if checks is None else checks,
+                           env={"HOME": "/home/odin", "CI": "true"})  # fmt: skip
+
+
 class FakeWorkspace:
     def __init__(self, spec: WorkspaceSpec, script: Script) -> None:
         self.spec = spec
@@ -130,8 +137,7 @@ class FakeWorkspace:
         self.files: dict[str, bytes] = {}
         self.commands: list[tuple[str, float | None]] = []
         self.destroyed = 0
-        self.profile = StackProfile(stack=Stack.PYTHON, image="python:3.12", install_command="uv sync",
-                                    test_command="uv run pytest -q")  # fmt: skip
+        self.environment = fake_environment()
         self.llm_gateway: str | None = "gw"
         self.started = asyncio.Event()
         self.ledger_reads = 0
@@ -385,10 +391,12 @@ async def test_success_publishes_the_branch_and_moves_to_qa(
     (run,) = [(c, t) for c, t in ws.commands if c.startswith("env ")]
     assert run == (claude_command(BINARY, settings), settings.developer_timeout_seconds)
     assert ws.destroyed == 1
-    # Odin's rules and the repository's commands go to the system prompt; the task to stdin.
+    # Odin's rules go to the system prompt; the task and the repository's commands (data) to stdin.
     system = ws.files[SYSTEM_FILE].decode()
-    assert "acme/shop" in system and "`uv run pytest -q`" in system and '"CLAUDE.md"' in system
-    assert f"<{ISSUE_TAG}>" in ws.files[PROMPT_FILE].decode() and "Fix the total" in ws.files[PROMPT_FILE].decode()
+    assert "acme/shop" in system and "uv run pytest -q" not in system and '"CLAUDE.md"' in system
+    prompt = ws.files[PROMPT_FILE].decode()
+    assert f"<{ISSUE_TAG}>" in prompt and "Fix the total" in prompt
+    assert '"command": "uv run pytest -q"' in prompt and '"install": "uv sync"' in prompt
     # Usage: every gateway record, before and after destroy (record_usage dedups by run_id/seq).
     assert [(u.seq, u.run_id) for u in reported] == [(1, "d1-test"), (2, "d1-test")] * 2
     assert ws.ledger_reads == 1  # review 6b L5: usage and budget stop from one read of the usage file

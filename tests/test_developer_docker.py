@@ -43,7 +43,7 @@ from odin.sandbox.network import ensure_image
 from odin.sandbox.push import HostBranchPublisher
 from odin.services.budget import USAGE_EVENT, record_usage
 from tests.conftest import FakeGitHub
-from tests.test_sandbox_docker import IMAGE, PREFIX, _docker_available, _git
+from tests.test_sandbox_docker import ENV_IMAGE, PREFIX, _docker_available, _git, write_odin_env
 
 pytestmark = [
     pytest.mark.docker,
@@ -156,6 +156,7 @@ def _settings(tmp_path: Path, **kw: Any) -> Settings:
         sandbox_cpus=2.0,
         sandbox_pids_limit=512,
         sandbox_label_prefix=PREFIX,
+        sandbox_env_image=ENV_IMAGE,
         # The fake upstream listens on 8080 and has a private Docker address (see test_gateway_docker).
         sandbox_proxy_allowed_ports=[80, 443, 8080],
         sandbox_proxy_connect_ports=[443, 8080],
@@ -226,6 +227,7 @@ async def rig_factory(tmp_path: Path) -> AsyncIterator[Any]:
         _git(work, "init", "-q", "-b", "main")
         (work / "README.md").write_text("hello\n")
         (work / "CLAUDE.md").write_text("# Demo\nA demo repository for Odin's tests. No tests to run.\n" * 5)
+        write_odin_env(work, checks={"hello": "test -s hello.txt"})
         _git(work, "add", "-A")
         _git(work, "commit", "-q", "-m", "init")
         origin = tmp_path / "origin.git"
@@ -257,7 +259,7 @@ def _sink(sessionmaker: async_sessionmaker[AsyncSession], task_id: int, settings
 
 
 async def _task(session: AsyncSession, *, budget: float | None = None) -> Task:
-    repo = Repository(full_name="acme/demo", trigger_label="agent", sandbox_image=IMAGE, budget_usd=budget)
+    repo = Repository(full_name="acme/demo", trigger_label="agent", budget_usd=budget)
     session.add(repo)
     await session.flush()
     task = Task(

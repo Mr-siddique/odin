@@ -57,6 +57,7 @@ Flow of ``run_development`` (state IMPLEMENTING or FIXING; caller commits):
 """
 
 import asyncio
+import json
 import tempfile
 import time
 import uuid
@@ -78,6 +79,7 @@ from odin.agents.claude_code import (
     classify_run,
     claude_command,
     commit_leftovers_command,
+    escape_json,
     fix_rules,
     resumed_note,
     system_prompt,
@@ -102,12 +104,12 @@ from odin.domain.states import TaskState
 from odin.failures import classify_failure
 from odin.github.client import GitHubGateway
 from odin.orchestrator.agent_run import cleanup_workspace, gateway_events, read_stream, report_gateway_usage
-from odin.orchestrator.comments import CLARIFICATION_MARKER, post_and_record
-from odin.orchestrator.context import code_span, trusted_view
+from odin.orchestrator.comments import CLARIFICATION_MARKER, code_span, post_and_record
+from odin.orchestrator.context import trusted_view
+from odin.orchestrator.environment import block_on_environment
 from odin.redaction import printable, redact_secrets
 from odin.sandbox.clone import CloneSource, branch_for_issue, github_clone_source
-from odin.sandbox.detect import SandboxOverrides
-from odin.sandbox.errors import SandboxError, SandboxSecurityError
+from odin.sandbox.errors import RepoEnvironmentError, SandboxError, SandboxSecurityError
 from odin.sandbox.protocols import ExecResult, Sandbox, Workspace, WorkspaceSpec
 from odin.sandbox.push import REJECTION_KINDS, BranchPublisher, PushRejected, PushResult
 from odin.services.budget import budget_for
@@ -288,20 +290,23 @@ async def run_development(
         issue_number=task.issue_number,
         default_branch=repo.default_branch,
         source=source,
-        overrides=SandboxOverrides(
-            image=repo.sandbox_image, install_command=repo.install_command, test_command=repo.test_command
-        ),
         llm_budget_usd=remaining,
     )
     findings = loop.open_findings if loop is not None else ()
     prompt = user_prompt(snapshot, task.validated_requirements, settings, findings=findings)
-    checks = _checks_for_hint(settings, repo.checks)
     with tempfile.TemporaryDirectory(prefix="odin-dev-", dir=deps.tmp_dir) as tmp:
         bundle = Path(tmp) / "branch.bundle"
-        report = await _run_in_sandbox(
-            deps, spec, settings, bundle, docs=docs, prompt=prompt, repository=repo.full_name, findings=findings,
-            checks=checks,
-        )  # fmt: skip
+        try:
+            report = await _run_in_sandbox(
+                deps, spec, settings, bundle, docs=docs, prompt=prompt, repository=repo.full_name, findings=findings,
+                repository_checks=repo.checks,
+            )  # fmt: skip
+        except RepoEnvironmentError as exc:
+            # Decision 31: raised only by ``sandbox.create`` (the repository's sandbox files or image),
+            # before Claude Code: nothing ran, nothing was spent, no checkpoint.
+            log.warning("developer.environment_failed", task_id=task.id, kind=exc.kind, error=str(exc))
+            await block_on_environment(session, task, github, settings, claimed_version, exc, step="developer")
+            return
         spent_after = spent_usd + report.llm_cost_usd
         log.info("developer.run_ended", task_id=task.id, run_id=run_id, **report.as_payload())
         payload = report.as_payload() | {
@@ -608,15 +613,6 @@ async def _store_responses(session: AsyncSession, task: Task, payload: Mapping[s
     await record_responses(session, task.id, answers)
 
 
-def _checks_for_hint(settings: Settings, repository_checks: Mapping[str, Any] | None) -> dict[str, str]:
-    """The checks QA will run, for the developer's prompt (the stack's test command is shown by
-    ``_commands_hint`` anyway). Invalid stored checks: none shown (QA refuses them)."""
-    try:
-        return resolve_checks(repository_checks, settings.qa_checks, None)
-    except ValueError:
-        return {}
-
-
 def _record_branch(task: Task, pushed: PushResult | None) -> None:
     """Only after the last pre-post version check: changing the task earlier would autoflush and
     make the check report the task as superseded by this very step."""
@@ -635,7 +631,7 @@ async def _run_in_sandbox(
     prompt: str,
     repository: str,
     findings: Sequence[PriorFinding] = (),
-    checks: Mapping[str, str] | None = None,
+    repository_checks: Mapping[str, Any] | None = None,
 ) -> RunReport:
     ws = await deps.sandbox.create(spec)
     try:
@@ -643,7 +639,8 @@ async def _run_in_sandbox(
         rules = system_prompt(
             repository=repository, branch=ws.branch, agent_docs=docs, workspace=settings.sandbox_workspace_dir
         )
-        rules += resumed_note(ws.resumed and ws.head_sha != ws.base_sha) + _commands_hint(ws, checks or {})
+        rules += resumed_note(ws.resumed and ws.head_sha != ws.base_sha)
+        prompt += commands_block(ws, repository_checks)
         if findings:
             rules += fix_rules()
             # Only this run's answers count: nothing the sandbox left there before.
@@ -800,20 +797,25 @@ async def _salvage(
     )
 
 
-def _commands_hint(ws: Workspace, checks: Mapping[str, str] | None = None) -> str:
-    """The repository's install/test commands as Odin's configuration knows them (operator config
-    or Odin's stack detection; no repository text), and the checks Odin's QA runs."""
-    profile = ws.profile
-    lines = []
-    if profile.install_command:
-        lines.append(f"- install dependencies: `{profile.install_command}`")
-    if profile.test_command:
-        lines.append(f"- run the tests: `{profile.test_command}`")
-    lines.extend(f"- QA check `{name}`: `{command}`" for name, command in (checks or {}).items())
-    if not lines:
+COMMANDS_TAG = "repository_commands"
+
+
+def commands_block(ws: Workspace, repository_checks: Mapping[str, Any] | None = None) -> str:
+    """The install command and the checks Odin's QA runs (decision 31: the default branch's
+    ``checks.toml``, or the operator's per-repository checks), for the developer's **user** prompt.
+    ``checks.toml`` is repository text (TOML strings may hold newlines and backticks): escaped JSON
+    inside a tag, never in the system prompt (R1, G5). Invalid operator checks: none shown (QA
+    refuses them)."""
+    env = ws.environment
+    try:
+        checks = resolve_checks(repository_checks, env.checks)
+    except ValueError:
+        checks = {}
+    if not env.install_command and not checks:
         return ""
+    data = {"install": env.install_command, "checks": [{"name": n, "command": c} for n, c in checks.items()]}
     return (
-        "\nOdin's configuration for this repository (prefer the agent guide if it says otherwise):\n"
-        + "\n".join(lines)
-        + "\n"
+        "\nThe repository's install command and the checks Odin's QA runs on your work (from its default "
+        "branch's Odin checks file; data, run from the repository root):\n\n"
+        f"<{COMMANDS_TAG}>\n{escape_json(json.dumps(data, ensure_ascii=False, indent=1))}\n</{COMMANDS_TAG}>\n"
     )

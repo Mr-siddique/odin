@@ -10,6 +10,18 @@ The product spec is [project.md](project.md). This file is the router; read only
 2. Read [docs/agents/guardrails.md](docs/agents/guardrails.md). These invariants are non-negotiable.
 3. Use the routing table below to find the files and decisions relevant to your task.
 
+## What a target repository must have
+
+Odin works on a repository only when its **default branch** has these files. It reads them from the default branch only, never from Odin's working branch, so the developer agent can't change its own environment or weaken its checks. If one is missing or invalid, Odin comments on the issue and blocks the task.
+
+| File | Purpose | Rule |
+|---|---|---|
+| Agent guide: `CLAUDE.md` (or `AGENTS.md`, `AGENT.md`, `.claude/CLAUDE.md`) | Layout, conventions and checks, for Odin's agents | A regular file (a symlink does not count) of at least 200 bytes (`ODIN_AGENT_DOCS_FILES`, `ODIN_AGENT_DOCS_MIN_BYTES`). [ADR-0015](docs/agents/decisions/0015-agent-readiness-gate.md) |
+| `.odin/Dockerfile` | The sandbox image. Built with only `.odin/` as context, and cached until those files change | Linux (glibc or musl); needs `sh`, coreutils and `git`; must run as an arbitrary non-root user (uid 1000, `HOME=/home/odin`, repo at `/workspace`); regular files only, at most 1000 files / 50 MiB. [ADR-0021](docs/agents/decisions/0021-repo-declared-sandbox.md) |
+| `.odin/checks.toml` | The commands Odin runs on every commit: optional `install = "..."`, then a `[checks]` table of `name = "command"` (1 to 20) | Only checks that run without starting the app. Unknown keys refused. Per-repo checks set by an operator override this file. [ADR-0021](docs/agents/decisions/0021-repo-declared-sandbox.md) |
+
+Users generate all three with `sh prompts/setup-target-repo.sh`, run inside the target repository. It starts Claude Code with [prompts/setup-target-repo.md](prompts/setup-target-repo.md), which loops until [prompts/verify-target-repo.sh](prompts/verify-target-repo.sh) passes. The verifier re-implements these rules in shell and Python, then builds the image and runs the checks as the sandbox does. **If you change these rules, or the sandbox's uid, HOME or workdir, update the prompt and the verifier in the same change.**
+
 ## Routing table
 
 | If you are working on… | Read first | Code lives in | Tests |
@@ -19,6 +31,7 @@ The product spec is [project.md](project.md). This file is the router; read only
 | Webhooks, intake, dedup | guardrails G3/G4, [ADR-0003](docs/agents/decisions/0003-idempotent-intake.md) | `src/odin/api/webhooks.py`, `src/odin/services/intake.py` | `tests/test_intake_and_context.py` |
 | Context validation / clarifications | spec §4, guardrails G5, [ADR-0007](docs/agents/decisions/0007-trusted-commenters.md) | `src/odin/orchestrator/context.py`, `src/odin/domain/trust.py` | `tests/test_intake_and_context.py` |
 | Agent-readiness gate (agent guide required) | [ADR-0015](docs/agents/decisions/0015-agent-readiness-gate.md) | `src/odin/domain/agent_docs.py`, `src/odin/orchestrator/context.py`, `github/client.find_agent_docs` | `tests/test_agent_readiness.py`, `tests/test_qa_readiness.py` |
+| Repository-declared sandbox (`.odin/Dockerfile`, `.odin/checks.toml`), env image build/cache, checks precedence, target-repo setup | [ADR-0021](docs/agents/decisions/0021-repo-declared-sandbox.md), guardrails G5/G6 | `src/odin/domain/repo_env.py`, `src/odin/sandbox/environment.py`, `src/odin/orchestrator/environment.py`, `domain/qa.resolve_checks`, `github/client.read_file`, `prompts/setup-target-repo.md`, `prompts/setup-target-repo.sh`, `prompts/verify-target-repo.sh` | `tests/test_repo_env.py`, `tests/test_sandbox.py`, `tests/test_sandbox_docker.py` (`-m "docker or online"`) |
 | Reminders / waiting for context | [ADR-0008](docs/agents/decisions/0008-clarification-reminders.md) | `src/odin/orchestrator/reminders.py` | `tests/test_reminders.py` |
 | Issue edited mid-run, worker interruption | guardrails G8, [ADR-0006](docs/agents/decisions/0006-mid-run-issue-edits.md) | `src/odin/services/intake.py`, `services/tasks.is_superseded` | `tests/test_intake_and_context.py` |
 | Agent roles (dev / QA / reviewer) | [ADR-0004](docs/agents/decisions/0004-agent-protocols.md) | `src/odin/agents/protocols.py` | — |
@@ -29,7 +42,7 @@ The product spec is [project.md](project.md). This file is the router; read only
 | Senior reviewer, full loop, approval before the PR | guardrails G2, [ADR-0019](docs/agents/decisions/0019-senior-reviewer.md) | `src/odin/orchestrator/review.py`, `src/odin/orchestrator/agent_run.py` (shell shared with QA), `src/odin/agents/claude_review.py`, `domain/qa.ReviewReport`, `services/findings.pr_gate`/`record_round`, `worker/steps.review_step` | `tests/test_review.py`, `tests/test_qa_8.py`, `tests/test_qa_loop_docker.py` (`-m "docker or online"`) |
 | PR step (final checks, live-head gate, idempotent PR), look-before-posting for comments | guardrails G2/G4, [ADR-0020](docs/agents/decisions/0020-pr-creation-and-look-before-posting.md), [ADR-0005](docs/agents/decisions/0005-same-sha-pr-gate.md) | `src/odin/orchestrator/pr.py`, `src/odin/orchestrator/pr_body.py`, `src/odin/domain/pr.py`, `src/odin/github/writes.py`, `orchestrator/comments.post_task_comment` | `tests/test_pr.py`, `tests/test_comment_dedup.py` |
 | Worker process, leases, reminders job | [ADR-0012](docs/agents/decisions/0012-worker-leases.md), [ADR-0008](docs/agents/decisions/0008-clarification-reminders.md) | `src/odin/worker/` | `tests/test_worker_*.py`, `tests/test_qa_3c.py` |
-| Sandbox (isolated workspace, stack detection, clone) | guardrails G5/G6, [ADR-0014](docs/agents/decisions/0014-docker-sandbox.md) | `src/odin/sandbox/` | `tests/test_sandbox.py`, `tests/test_sandbox_docker.py`, `tests/test_qa_4.py` (Docker tests: `-m "docker or online"`) |
+| Sandbox (isolated workspace, clone, env image) | guardrails G5/G6, [ADR-0014](docs/agents/decisions/0014-docker-sandbox.md) | `src/odin/sandbox/` | `tests/test_sandbox.py`, `tests/test_sandbox_docker.py`, `tests/test_qa_4.py` (Docker tests: `-m "docker or online"`) |
 | GitHub API calls | guardrails G4 | `src/odin/github/` | fakes in `tests/conftest.py` |
 | DB schema | "Schema changes" below | `src/odin/db/models.py`, `migrations/` | — |
 | Dashboard API (UI deferred, see memory.md) | spec §14 | `src/odin/api/tasks.py` | `tests/test_intake_and_context.py` |

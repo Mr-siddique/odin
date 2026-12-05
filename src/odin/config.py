@@ -12,6 +12,7 @@ from odin.domain.agent_docs import (
     DEFAULT_COMMENT_TEMPLATE,
     MAX_RENDERED_COMMENT_CHARS,
     check_comment_template,
+    check_doc_path,
     normalize_doc_paths,
     worst_case_comment_length,
 )
@@ -50,12 +51,20 @@ from odin.domain.qa import (
     MAX_CHECKS,
     NO_CHECKS_PLACEHOLDERS,
     ROUND_LIMIT_PLACEHOLDERS,
-    validate_checks,
+)
+from odin.domain.repo_env import (
+    BUILD_FAILED_PLACEHOLDERS,
+    DEFAULT_BUILD_FAILED_COMMENT,
+    DEFAULT_REPO_ENV_COMMENT,
+    REPO_ENV_PLACEHOLDERS,
+    EnvPaths,
 )
 
 # A docker image reference: no whitespace, never starting with '-' (so it is never read as a flag).
 IMAGE_PATTERN = r"^[a-z0-9][A-Za-z0-9._:/@-]{0,254}$"
 _IMAGE = IMAGE_PATTERN
+# A single file name (no directory), plain characters only.
+_FILE_NAME = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$"
 # An absolute in-container directory (not "/"), plain characters only.
 _CONTAINER_DIR = r"^(/[A-Za-z0-9._-]+)+$"
 # docker --memory with a unit (a unitless value means bytes, which docker refuses below 6 MB).
@@ -326,12 +335,6 @@ class Settings(BaseSettings):
     developer_push_retry_seconds: float = Field(default=10, ge=0, le=300)
 
     # QA agent and the developer <-> QA loop (chunk 7, product decisions 24-26, ADR-0018).
-    # Default check commands (JSON object name -> shell command, run with ``sh -c`` in the sandbox)
-    # for repositories without their own ``checks``. Both empty: the detected stack's test command
-    # (``test_command`` override / ``ODIN_SANDBOX_TEST_<STACK>``). Still nothing: comment + BLOCKED
-    # (QA never approves on zero checks). Operator configuration only, never read from the
-    # repository (the code being checked could change it).
-    qa_checks: dict[str, str] = Field(default_factory=dict)
     # Wall-clock and turn limits of one QA Claude Code run (reaching either: comment + BLOCKED).
     qa_timeout_seconds: float = Field(default=1800, gt=0, le=6 * 3600)
     qa_max_turns: int = Field(default=100, ge=1, le=10_000)
@@ -347,7 +350,8 @@ class Settings(BaseSettings):
     # findings open: BLOCKED. Empty = built-in text. Placeholders: {rounds}, {findings} (Odin's list
     # of the open findings, sanitised), {progress}, {label}.
     qa_round_limit_comment: str = ""
-    # Comment when no check command is configured or detected: BLOCKED. Placeholder: {label}.
+    # Comment when the operator's per-repository checks are invalid (so there are none to run): BLOCKED.
+    # Placeholder: {label}.
     qa_no_checks_comment: str = ""
     # Comment when checks fail because of the environment, not the code (spec §6): BLOCKED.
     # Placeholders: {checks} (the failing check names as code spans), {label}.
@@ -540,31 +544,39 @@ class Settings(BaseSettings):
     # leaves the Docker daemon's default. Applies to proxies created from then on.
     sandbox_proxy_log_max_size: str = Field(default="10m", pattern=r"^([1-9][0-9]{0,5}[kmg])?$")
     sandbox_proxy_log_max_file: int = Field(default=3, ge=1, le=100)
-    # Per-stack images (each must contain git and /bin/sh) and default commands. A command left
-    # unset uses the built-in default that adapts to the repo's markers (e.g. ``npm ci`` only
-    # with a lockfile, ``./gradlew`` when present); an empty value means "no default command".
-    # Per-repository overrides (Repository.sandbox_image / install_command / test_command) win.
-    sandbox_image_go: str = Field(default="golang:1.25-trixie", pattern=_IMAGE)
-    sandbox_image_python: str = Field(default="python:3.12-trixie", pattern=_IMAGE)
-    sandbox_image_maven: str = Field(default="maven:3.9-eclipse-temurin-21", pattern=_IMAGE)
-    sandbox_image_gradle: str = Field(default="gradle:8.14-jdk21", pattern=_IMAGE)
-    sandbox_image_node: str = Field(default="node:24-trixie", pattern=_IMAGE)
-    sandbox_image_react_native: str = Field(default="node:24-trixie", pattern=_IMAGE)
-    sandbox_image_generic: str = Field(default="buildpack-deps:trixie", pattern=_IMAGE)
-    sandbox_install_go: str | None = None
-    sandbox_install_python: str | None = None
-    sandbox_install_maven: str | None = None
-    sandbox_install_gradle: str | None = None
-    sandbox_install_node: str | None = None
-    sandbox_install_react_native: str | None = None
-    sandbox_install_generic: str | None = None
-    sandbox_test_go: str | None = None
-    sandbox_test_python: str | None = None
-    sandbox_test_maven: str | None = None
-    sandbox_test_gradle: str | None = None
-    sandbox_test_node: str | None = None
-    sandbox_test_react_native: str | None = None
-    sandbox_test_generic: str | None = None
+    # The repository-declared sandbox (product decision 31, ADR-0021). Each repository keeps, on its
+    # default branch, ``<ODIN_REPO_ENV_DIR>/<ODIN_REPO_DOCKERFILE>`` (the environment) and
+    # ``<ODIN_REPO_ENV_DIR>/<ODIN_REPO_CHECKS_FILE>`` (``install`` + ``[checks]``). Odin reads both
+    # only from the default branch, never from its working branch. The readiness gate refuses a
+    # repository without them (comment + BLOCKED, zero tokens).
+    repo_env_dir: str = ".odin"
+    repo_dockerfile: str = Field(default="Dockerfile", pattern=_FILE_NAME)
+    repo_checks_file: str = Field(default="checks.toml", pattern=_FILE_NAME)
+    # Size cap of the Dockerfile and of the checks file (each), and of the whole build context (every
+    # file under ODIN_REPO_ENV_DIR together). The file cap stays under the GitHub contents API's 1 MB
+    # limit for inline content (the gate reads both files through it, review R5).
+    repo_env_file_max_bytes: int = Field(default=256 * 1024, ge=1024, le=1_000_000)
+    repo_env_context_max_bytes: int = Field(default=50 * 1024 * 1024, ge=1024, le=4 * 1024**3)
+    # Refusal comment when a file is missing or invalid. Empty = the built-in text (with an example
+    # of both files). Placeholders: {problems} (Odin's list), {dockerfile}, {checks_file}, {env_dir},
+    # {label} (code spans).
+    repo_env_comment: str = ""
+    # The image built from a repository's Dockerfile is tagged ``<ODIN_SANDBOX_ENV_IMAGE>:<hash>``
+    # (hash of the clone URL and the default branch's ODIN_REPO_ENV_DIR tree) and reused while those
+    # files don't change. Old tags are not removed by Odin.
+    sandbox_env_image: str = Field(default="odin-sandbox-env", pattern=r"^[a-z0-9]+([._-][a-z0-9]+)*$")
+    # ``docker build`` of a repository's Dockerfile (runs on the host's Docker daemon; not a fix
+    # round: a failure is a comment + BLOCKED).
+    sandbox_build_timeout_seconds: float = Field(default=1800, gt=0, le=6 * 3600)
+    # How much of a failed build's output (its end, scrubbed) is kept in the task's event.
+    sandbox_build_log_tail_chars: int = Field(default=3000, ge=200, le=50_000)
+    # ``docker build --pull`` on a cache miss: base images are refreshed, and a ``FROM`` can't resolve
+    # to an image that exists only on this host (another repository's env image, Odin's proxy or
+    # gateway image). Part of the image tag, so changing it rebuilds.
+    sandbox_build_pull: bool = True
+    # Comment when the build fails. Empty = built-in text. Placeholders: {reason} (Odin's phrase),
+    # {dockerfile}, {label} (code spans).
+    sandbox_build_failed_comment: str = ""
 
     @field_validator("agent_docs_files")
     @classmethod
@@ -620,10 +632,34 @@ class Settings(BaseSettings):
                 setattr(self, name, self.default_model)
         return self
 
-    @field_validator("qa_checks")
+    @field_validator("repo_env_dir")
     @classmethod
-    def _qa_checks(cls, value: dict[str, str]) -> dict[str, str]:
-        return validate_checks(value)
+    def _repo_env_dir(cls, value: str) -> str:
+        try:
+            return check_doc_path(value)
+        except ValueError as exc:  # same rules as a doc path, but name the setting (review R6)
+            raise ValueError(str(exc).replace("agent doc path", "ODIN_REPO_ENV_DIR")) from None
+
+    @field_validator("repo_env_comment")
+    @classmethod
+    def _repo_env_comment(cls, value: str) -> str:
+        return check_template(value, REPO_ENV_PLACEHOLDERS, "ODIN_REPO_ENV_COMMENT")
+
+    @field_validator("sandbox_build_failed_comment")
+    @classmethod
+    def _build_failed_comment(cls, value: str) -> str:
+        return check_template(value, BUILD_FAILED_PLACEHOLDERS, "ODIN_SANDBOX_BUILD_FAILED_COMMENT")
+
+    def repo_env_comment_template(self) -> str:
+        return self.repo_env_comment if self.repo_env_comment.strip() else DEFAULT_REPO_ENV_COMMENT
+
+    def build_failed_comment_template(self) -> str:
+        text = self.sandbox_build_failed_comment
+        return text if text.strip() else DEFAULT_BUILD_FAILED_COMMENT
+
+    def repo_env_paths(self) -> EnvPaths:
+        """The repository's sandbox paths (the one place they are built, review simplification 2)."""
+        return EnvPaths.of(self.repo_env_dir, self.repo_dockerfile, self.repo_checks_file)
 
     @field_validator("qa_round_limit_comment")
     @classmethod
@@ -792,6 +828,7 @@ class Settings(BaseSettings):
         review_run = self.sandbox_exec_timeout_seconds + self.reviewer_timeout_seconds
         longest = (
             self.sandbox_clone_timeout_seconds
+            + self.sandbox_build_timeout_seconds
             + self.sandbox_create_timeout_seconds
             + self.claude_code_download_timeout_seconds
             + max(self.developer_timeout_seconds, qa_run, review_run)
@@ -801,7 +838,7 @@ class Settings(BaseSettings):
             raise ValueError(
                 f"ODIN_SANDBOX_MAX_AGE_SECONDS must exceed the longest developer, QA or review run ({longest:.0f} s: "
                 "ODIN_DEVELOPER_TIMEOUT_SECONDS, the install, check and QA timeouts, or the install and reviewer "
-                "timeouts, plus the clone, create, "
+                "timeouts, plus the clone, build, create, "
                 "download and docker timeouts), or the startup sweep could remove a running sandbox"
             )
         return self

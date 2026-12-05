@@ -1,6 +1,5 @@
 """Read API backing the dashboard (spec §14) plus repository configuration."""
 
-import re
 from datetime import datetime
 from typing import Annotated, Any
 
@@ -10,7 +9,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from odin.api.deps import require_api_token
-from odin.config import IMAGE_PATTERN, Settings, get_settings
+from odin.config import Settings, get_settings
 from odin.db.models import Approval, Clarification, Finding, Repository, Task, TaskEvent
 from odin.db.session import get_session
 from odin.domain.qa import validate_checks
@@ -27,38 +26,16 @@ MAX_LABEL_CHARS = 50
 class _RepositorySettings(BaseModel):
     """Per-repository settings shared by create and update, with the same validation."""
 
-    # Sandbox overrides (ADR-0014); None = auto-detect. Commands run with ``sh -c`` inside the
-    # repository's container only, never on the host.
-    sandbox_image: str | None = Field(default=None, max_length=255)
-    install_command: str | None = Field(default=None, max_length=4000)
-    test_command: str | None = Field(default=None, max_length=4000)
     # Per-task budget in US dollars (ADR-0016); None = ODIN_TASK_BUDGET_USD.
     budget_usd: float | None = Field(default=None, ge=0, le=10_000, allow_inf_nan=False)
-    # QA check commands, name -> command (decision 25, ADR-0018). Operator config only: never read
-    # from the repository. Empty (or null) = ODIN_QA_CHECKS, else the detected stack's test command.
+    # QA check commands, name -> command (decisions 25, 31). Operator override: empty (or null) = the
+    # repository's own ``.odin/checks.toml`` ``[checks]``, read from its default branch.
     checks: dict[str, Any] | None = None
 
     @field_validator("checks")
     @classmethod
     def _checks(cls, v: dict[str, Any] | None) -> dict[str, str]:
         return validate_checks(v or {})
-
-    @field_validator("sandbox_image")
-    @classmethod
-    def _image_ref(cls, v: str | None) -> str | None:
-        if v is not None and not re.fullmatch(IMAGE_PATTERN, v):
-            raise ValueError("not a valid image reference (e.g. python:3.12-trixie or name@sha256:...)")
-        return v
-
-    @field_validator("install_command", "test_command")
-    @classmethod
-    def _command(cls, v: str | None) -> str | None:
-        if v is None:
-            return None
-        v = v.strip()
-        if "\0" in v:
-            raise ValueError("command must not contain NUL")
-        return v or None
 
 
 def _check_label(v: str) -> str:
@@ -69,6 +46,9 @@ def _check_label(v: str) -> str:
 
 
 class RepositoryIn(_RepositorySettings):
+    # Unknown fields are refused, not ignored (QA-10 F10): a removed override such as
+    # ``sandbox_image`` must not look accepted.
+    model_config = ConfigDict(extra="forbid")
     full_name: str
     trigger_label: str = "agent"
     default_branch: str = "main"
@@ -83,7 +63,7 @@ class RepositoryIn(_RepositorySettings):
 
 class RepositoryPatch(_RepositorySettings):
     """``PATCH /api/repositories/{id}``: only the fields sent change; ``null`` clears an override
-    (back to auto-detection / ``ODIN_TASK_BUDGET_USD``). A new trigger label applies to label
+    (back to the repository's ``.odin/checks.toml`` / ``ODIN_TASK_BUDGET_USD``). A new trigger label applies to label
     events from then on; tasks already started keep running (ADR-0009)."""
 
     model_config = ConfigDict(extra="forbid")
@@ -118,9 +98,6 @@ class RepositoryOut(BaseModel):
     checks: dict[str, Any] = {}
     enabled: bool
     installation_id: int | None = None
-    sandbox_image: str | None = None
-    install_command: str | None = None
-    test_command: str | None = None
     budget_usd: float | None = None
 
 

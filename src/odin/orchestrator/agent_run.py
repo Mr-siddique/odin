@@ -13,7 +13,9 @@ REVIEW_IN_PROGRESS; caller commits):
    trusted comments only, an installation token), then a fresh sandbox cloned from the pushed branch
    ``odin/issue-<n>`` with the run's LLM gateway (budget = what is left). The branch missing is
    transient (retried by the worker, nothing spent); its head not being ``task.head_sha`` is
-   ``branch_moved``: failed comment + BLOCKED before any agent (G2). Then the role's own work
+   ``branch_moved``: failed comment + BLOCKED before any agent (G2). The repository's sandbox files
+   missing/invalid or its image failing to build (decision 31, ``RepoEnvironmentError``): comment +
+   BLOCKED, no agent (``orchestrator.environment``). Then the role's own work
    (``run``), which ends in ``run_readonly_agent``; the sandbox is always destroyed and its usage
    reported. The outcome is checkpointed (``<role>.outcome``): a failed comment or commit is retried
    without another run.
@@ -52,12 +54,12 @@ from odin.domain.developer import LIMIT_ENDS, Progress, RunEnd, render_failed, r
 from odin.domain.qa import CheckRun, Finding, InvalidAgentFile, PriorFinding, QAReport, parse_report
 from odin.domain.states import TaskState
 from odin.github.client import GitHubGateway, IssueSnapshot
-from odin.orchestrator.comments import CLARIFICATION_MARKER, post_and_record
-from odin.orchestrator.context import code_span, sanitize_question, trusted_view
+from odin.orchestrator.comments import CLARIFICATION_MARKER, code_span, post_and_record
+from odin.orchestrator.context import sanitize_question, trusted_view
+from odin.orchestrator.environment import block_on_environment
 from odin.redaction import printable, redact_secrets
 from odin.sandbox.clone import branch_for_issue
-from odin.sandbox.detect import SandboxOverrides
-from odin.sandbox.errors import SandboxError, SandboxInfraError, SandboxSecurityError
+from odin.sandbox.errors import RepoEnvironmentError, SandboxError, SandboxInfraError, SandboxSecurityError
 from odin.sandbox.gateway import GatewayUsage
 from odin.sandbox.protocols import ExecResult, Workspace, WorkspaceSpec
 from odin.services.budget import budget_for
@@ -242,12 +244,15 @@ async def run_agent_step(
     source = deps.source(settings, repo.full_name, await github.git_token())
     spec = WorkspaceSpec(
         task_id=task.id, run_id=run_id, issue_number=task.issue_number, default_branch=repo.default_branch,
-        source=source,
-        overrides=SandboxOverrides(image=repo.sandbox_image, install_command=repo.install_command,
-                                   test_command=repo.test_command),
-        llm_budget_usd=remaining,
+        source=source, llm_budget_usd=remaining,
     )  # fmt: skip
-    ws = await deps.sandbox.create(spec)
+    try:
+        ws = await deps.sandbox.create(spec)
+    except RepoEnvironmentError as exc:
+        # Decision 31: the repository's sandbox files or image; before any agent, zero tokens.
+        log.warning(f"{role.prefix}.environment_failed", task_id=task.id, kind=exc.kind, error=str(exc))
+        await block_on_environment(session, task, github, settings, claimed_version, exc, step=role.prefix)
+        return
     try:
         ctx = AgentRun(ws=ws, deps=deps, settings=settings, task=task, role=role, snapshot=snapshot, docs=docs,
                        loop=loop, spent_usd=spent_usd, budget=budget, run_id=run_id)  # fmt: skip

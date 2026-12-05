@@ -22,7 +22,8 @@ DEFAULT_COMMENT_TEMPLATE = (
     "Odin can't work on this repository yet: it has no agent guide of at least {min_bytes} bytes. Add {files} "
     "to the default branch (paths are relative to the repository root) describing the project for "
     "coding agents: what it is, how to install, test and run it, where the code lives, and its conventions "
-    "(it can link to more docs). Then a maintainer can remove and re-add the {label} label to try again."
+    "(it can link to more docs). A coding agent can write it with Odin's `prompts/setup-target-repo.sh`. "
+    "Then a maintainer can remove and re-add the {label} label to try again."
 )
 
 

@@ -7,7 +7,8 @@ APPROVED; caller commits):
    and the reviewer approved). Missing or different: ``pr_branch_moved`` failed comment + BLOCKED.
 2. Odin's final checks (decision 25), zero tokens: a fresh sandbox **without an LLM gateway** cloned
    from the branch (its head must again be ``task.head_sha``), the checks resolved like QA's
-   (repository ``checks`` -> ``ODIN_QA_CHECKS`` -> the stack's test command), install + every check
+   (the operator's repository ``checks`` -> the default branch's ``.odin/checks.toml``, decision 31;
+   the image and install command from that default branch too), install + every check
    run by Odin, and the changed files read (``git diff --name-status`` against the default branch,
    for the body). This repeats QA's own run of the checks on the same commit on purpose: a PR never
    rests on a result produced inside an agent's step (decision 25). A failure here is not a code
@@ -57,15 +58,14 @@ from odin.domain.states import TaskState
 from odin.github.client import GitHubGateway
 from odin.github.errors import classify_response
 from odin.github.writes import ForeignPullRequest, OpenedPullRequest, close_own_pull_request, open_pull_request
-from odin.orchestrator.comments import CLARIFICATION_MARKER, own_pull, post_and_record
-from odin.orchestrator.context import code_span
+from odin.orchestrator.comments import CLARIFICATION_MARKER, code_span, own_pull, post_and_record
 from odin.orchestrator.develop import DeveloperDeps
+from odin.orchestrator.environment import environment_event, render_environment_comment
 from odin.orchestrator.pr_body import ChangedFile, PrBodyInputs, parse_name_status, render_body
 from odin.orchestrator.qa import run_checks
 from odin.redaction import printable
 from odin.sandbox.clone import branch_for_issue
-from odin.sandbox.detect import SandboxOverrides
-from odin.sandbox.errors import SandboxInfraError
+from odin.sandbox.errors import RepoEnvironmentError, SandboxInfraError
 from odin.sandbox.protocols import Workspace, WorkspaceSpec
 from odin.services.budget import budget_for, spend_by_role
 from odin.services.checkpoints import Checkpoint, save_checkpoint
@@ -140,7 +140,15 @@ async def run_pr(
         return
     final = FinalChecks.from_checkpoint(checkpoint, head)
     if final is None:
-        final = await _final_checks(task, github, deps, settings, run_id)
+        try:
+            final = await _final_checks(task, github, deps, settings, run_id)
+        except RepoEnvironmentError as exc:
+            # Decision 31: the repository's sandbox files or image (zero tokens, not a fix round).
+            log.warning("pr.environment_failed", task_id=task.id, kind=exc.kind, error=str(exc))
+            await _block(session, task, github, settings, claimed_version,
+                         render_environment_comment(settings, task, exc), f"pr_env_{exc.kind}",
+                         environment_event(exc, "pr"), "PR: repository sandbox could not be prepared")  # fmt: skip
+            return
         log.info("pr.final_checks", task_id=task.id, kind=final.kind, passed=final.passed)
         if final.kind == "ran":
             await save_checkpoint(PR_CHECKS_CHECKPOINT, final.as_dict())
@@ -155,7 +163,7 @@ async def run_pr(
     if final.kind == "no_checks":
         body = render_no_checks(settings.no_checks_comment_template(), label=label)
         await _block(session, task, github, settings, claimed_version, body, "pr_no_checks", {"sha": head},
-                     "PR: no checks configured or detected")  # fmt: skip
+                     "PR: no valid checks configured")  # fmt: skip
         return
     if not final.passed:
         failing = ", ".join(code_span(r.name[:100]) for r in final.runs if not r.passed)
@@ -298,10 +306,7 @@ async def _final_checks(
     source = deps.source(settings, repo.full_name, await github.git_token())
     spec = WorkspaceSpec(
         task_id=task.id, run_id=run_id, issue_number=task.issue_number, default_branch=repo.default_branch,
-        source=source,
-        overrides=SandboxOverrides(image=repo.sandbox_image, install_command=repo.install_command,
-                                   test_command=repo.test_command),
-        llm_budget_usd=None,
+        source=source, llm_budget_usd=None,
     )  # fmt: skip
     ws = await deps.sandbox.create(spec)
     try:
@@ -310,7 +315,7 @@ async def _final_checks(
         if ws.head_sha != task.head_sha:
             return FinalChecks("moved", ws.head_sha)
         try:
-            checks = resolve_checks(repo.checks, settings.qa_checks, ws.profile.test_command)
+            checks = resolve_checks(repo.checks, ws.environment.checks)
         except ValueError as exc:
             log.warning("pr.invalid_repository_checks", task_id=task.id, error=str(exc))
             checks = {}

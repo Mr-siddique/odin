@@ -276,12 +276,16 @@ async def test_final_check_failure_blocks_without_a_pr_or_a_fix_round(
     assert event.payload["checks"][0]["output_tail"] == "1 failed"
 
 
-async def test_no_checks_at_all_blocks(sm: async_sessionmaker[AsyncSession], settings: Settings) -> None:
-    rig = _rig(ql.LoopScript(head=HEAD, test_command=None))
+async def test_invalid_operator_checks_block(sm: async_sessionmaker[AsyncSession], settings: Settings) -> None:
+    rig = _rig(ql.LoopScript(head=HEAD))
     task_id = await _seed_approved(sm)
+    async with sm() as s:
+        task = await dev._load(s, task_id)
+        task.repository.checks = {"install": "make deps"}  # reserved name: invalid
+        await s.commit()
     await _pr(sm, task_id, rig, settings)
     assert (await dev._state(sm, task_id)).state is TaskState.BLOCKED and rig.github.pulls == []
-    assert "no check command" in rig.github.posted[0]
+    assert "check commands configured for this repository" in rig.github.posted[0]
 
 
 @pytest.mark.parametrize(
@@ -545,6 +549,20 @@ def test_file_names_are_code_spans_and_lists_are_capped(settings: Settings) -> N
     files = [ChangedFile("M", f"src/@user/#{i}.py") for i in range(30)]
     body = render_body(settings.model_copy(update={"pr_list_items": 5}), _inputs(files=files))
     assert "`src/@user/#0.py`" in body and "`src/@user/#5.py`" not in body and "and 25 more files" in body
+
+
+@pytest.mark.parametrize(
+    ("path", "flagged"),
+    [(".odin/checks.toml", True), (".odin/Dockerfile", True), (".odin", True), (".odinrc", False),
+     ("src/.odin/x", False)],
+)  # fmt: skip
+def test_body_flags_a_change_to_odins_sandbox_files(settings: Settings, path: str, flagged: bool) -> None:
+    """Lead decision (QA-10 F4): a PR touching the repository's ``.odin/`` is not refused, but its body
+    says so first, for the human who merges it."""
+    body = render_body(settings, _inputs(files=[ChangedFile("M", "src/cart.py"), ChangedFile("M", path)]))
+    assert ("This pull request changes Odin's sandbox or checks (`.odin`)" in body) is flagged
+    custom = settings.model_copy(update={"repo_env_dir": "ci/odin"})
+    assert "changes Odin's sandbox" not in render_body(custom, _inputs(files=[ChangedFile("M", path)]))
 
 
 def test_body_is_cut_at_a_line_under_the_cap(settings: Settings) -> None:

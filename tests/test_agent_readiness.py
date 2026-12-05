@@ -93,13 +93,14 @@ async def test_missing_docs_comment_blocks_and_spends_no_tokens(
         "Odin can't work on this repository yet: it has no agent guide of at least 200 bytes. Add `CLAUDE.md`, "
         "`AGENTS.md`, `AGENT.md` or `.claude/CLAUDE.md` to the default branch (paths are relative to the "
         "repository root) describing the project for coding agents: what it is, how to install, test and run it, "
-        "where the code lives, and its conventions (it can link to more docs). Then a maintainer can remove and "
-        "re-add the `agent` label to try again."
+        "where the code lives, and its conventions (it can link to more docs). A coding agent can write it with "
+        "Odin's `prompts/setup-target-repo.sh`. Then a maintainer can remove and re-add the `agent` label to "
+        "try again."
     )
     assert not has_odin_command(gh.posted[0])
     assert await _kinds(session) == ["not_agent_ready"]
     [posted] = await _events(session, "context.not_agent_ready_posted")
-    assert posted == {"comment_id": 1001, "found": [], "min_bytes": 200}
+    assert posted == {"comment_id": 1001, "found": [], "min_bytes": 200, "environment_problems": []}
     assert await _events(session, "context.agent_docs") == []
     assert await _events(session, "context.verdict") == []
 

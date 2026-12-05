@@ -5,7 +5,7 @@ import os
 import re
 import shutil
 import subprocess
-from collections.abc import AsyncIterator, Iterator, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -22,6 +22,7 @@ from odin.github.client import (
     IssueComment,
     IssueSnapshot,
     PullRequest,
+    RepoBlob,
     RepoFile,
     group_doc_paths,
     match_doc_entries,
@@ -58,8 +59,15 @@ def _remove_docker_test_objects(request: pytest.FixtureRequest) -> Iterator[None
         return res.stdout
 
     p = DOCKER_TEST_PREFIX
-    if f"{p}-" not in docker("ps", "-a", "--format", "{{.Names}}") + docker("network", "ls", "--format", "{{.Name}}"):
-        return
+    if f"{p}-" in docker("ps", "-a", "--format", "{{.Names}}") + docker("network", "ls", "--format", "{{.Name}}"):
+        _remove_containers_and_networks(docker, p)
+    # The sandbox env images the tests built (ADR-0021): only images carrying the test prefix's label.
+    images = docker("images", "-q", "--filter", f"label={p}.env=true").split()
+    if images:
+        docker("rmi", "--force", *sorted(set(images)))
+
+
+def _remove_containers_and_networks(docker: Callable[..., str], p: str) -> None:
     for label in (f"{p}.proxy=true", f"{p}.gateway=true", f"{p}.test=true"):
         ids = docker("ps", "-aq", "--filter", f"label={label}").split()
         if ids:
@@ -194,8 +202,20 @@ def strip_post_marker(body: str) -> str:
 DEFAULT_REPO_TREE: dict[str, list[dict[str, Any]]] = {"": [{"name": "CLAUDE.md", "type": "file", "size": 4096}]}
 
 
+# A repository that declares its sandbox (decision 31) on its default branch by default.
+DEFAULT_DOCKERFILE = b"FROM python:3.12-slim\nRUN apt-get update && apt-get install -y --no-install-recommends git\n"
+DEFAULT_CHECKS_TOML = b'install = "uv sync"\n\n[checks]\ntests = "uv run pytest -q"\n'
+DEFAULT_REPO_FILES: dict[str, bytes] = {
+    ".odin/Dockerfile": DEFAULT_DOCKERFILE,
+    ".odin/checks.toml": DEFAULT_CHECKS_TOML,
+}
+
+
 class FakeGitHub:
-    def __init__(self, body: str = "Fix the cart issue.", tree: dict[str, Any] | None = None) -> None:
+    def __init__(
+        self, body: str = "Fix the cart issue.", tree: dict[str, Any] | None = None,
+        files: dict[str, bytes] | None = None,
+    ) -> None:  # fmt: skip
         self.body = body
         self.comments: list[IssueComment] = []
         self.posted: list[str] = []
@@ -203,6 +223,9 @@ class FakeGitHub:
         # is missing raises the same HTTPStatusError the real client would.
         self.tree: dict[str, Any] = dict(DEFAULT_REPO_TREE if tree is None else tree)
         self.contents_calls: list[str] = []
+        # Files on the default branch for ``read_file`` (path -> bytes); a missing path is None.
+        self.files: dict[str, bytes] = dict(DEFAULT_REPO_FILES if files is None else files)
+        self.file_reads: list[tuple[str, str]] = []
         # Branches on "GitHub" (name -> head); the developer tests' fake publisher pushes here.
         self.branches: dict[str, str] = {}
         # Pull requests (decision 28/29): every one created, with its base, title, body and state.
@@ -224,6 +247,13 @@ class FakeGitHub:
                 raise httpx.HTTPStatusError("404", request=req, response=httpx.Response(404, request=req))
             found.extend(match_doc_entries(directory, configured, self.tree[directory]))
         return found
+
+    async def read_file(self, repo_full_name: str, path: str, *, ref: str, max_bytes: int) -> RepoBlob | None:
+        self.file_reads.append((path, ref))
+        data = self.files.get(path)
+        if data is None:
+            return None
+        return RepoBlob(len(data), data if len(data) <= max_bytes else None)
 
     async def git_token(self) -> SecretStr:
         return SecretStr("ghs_fake-installation-token")

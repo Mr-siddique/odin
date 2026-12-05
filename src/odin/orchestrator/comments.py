@@ -1,5 +1,6 @@
 """Shared helpers for comments Odin posts on issues."""
 
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
@@ -110,3 +111,14 @@ async def post_and_record(
     session.add(Clarification(task_id=task.id, kind=kind, github_comment_id=posted.comment_id, body=posted.body,
                               questions_hash=None if posted.reused else questions_hash))  # fmt: skip
     return posted
+
+
+def code_span(text: str) -> str:
+    """Operator config (a label, a file path) as one inline code span, shown verbatim.
+
+    Only whitespace is collapsed (one line). CommonMark: a code span opened by N backticks may
+    contain shorter runs, so the fence is one longer than the longest run, padded if it has any."""
+    text = " ".join(text.split())
+    fence = "`" * (max((len(run) for run in re.findall(r"`+", text)), default=0) + 1)
+    pad = " " if "`" in text else ""
+    return f"{fence}{pad}{text}{pad}{fence}"

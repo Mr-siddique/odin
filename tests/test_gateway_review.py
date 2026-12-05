@@ -315,9 +315,9 @@ def test_gateway_and_proxy_logs_are_rotated(tmp_path: Path) -> None:
 
 async def test_legacy_repository_rows_still_list(client: AsyncClient, sessionmaker: Sessionmaker) -> None:
     """``RepositoryOut`` no longer inherits the input validators: a row stored before a rule
-    existed (a long or empty trigger label, an odd image reference) must not 500 the listing."""
+    existed (a long or empty trigger label) must not 500 the listing."""
     async with sessionmaker() as s:
-        s.add(Repository(full_name="acme/legacy", trigger_label="x" * 60, sandbox_image="not an image!"))
+        s.add(Repository(full_name="acme/legacy", trigger_label="x" * 60))
         s.add(Repository(full_name="acme/empty", trigger_label=""))
         await s.commit()
     r = await client.get("/api/repositories", headers={"Authorization": f"Bearer {API_TOKEN}"})

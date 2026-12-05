@@ -17,13 +17,14 @@ These files explain *why* Odin is built the way it is. Read the relevant record 
 | [0011](0011-github-error-classification.md) | GitHub errors classified (transient / retry_after); installation id is a cache | Accepted |
 | [0012](0012-worker-leases.md) | Worker: DB-as-queue with leases, classified failures, cooperative interruption | Accepted |
 | [0013](0013-claude-context-validator.md) | Claude context validator: one structured call, hardened questions, classified errors, usage events | Accepted |
-| [0014](0014-docker-sandbox.md) | Docker sandbox: one hardened container per task run, cloned on the host, no secrets inside | Accepted |
+| [0014](0014-docker-sandbox.md) | Docker sandbox: one hardened container per task run, cloned on the host, no secrets inside | Accepted (stack detection superseded by 0021) |
 | [0015](0015-agent-readiness-gate.md) | Agent-readiness gate: no non-empty agent guide (`CLAUDE.md`/`AGENTS.md`), no task; zero tokens | Accepted |
 | [0016](0016-llm-gateway-and-budget.md) | Per-run LLM gateway holds the Anthropic key outside the sandbox; task budget metered in dollars | Accepted |
 | [0017](0017-developer-step.md) | Developer step: Claude Code in the sandbox, Odin pushes the branch | Accepted |
 | [0018](0018-developer-qa-loop.md) | Developer -> QA loop with structured findings | Accepted |
 | [0019](0019-senior-reviewer.md) | Senior reviewer and the full developer -> QA -> reviewer loop | Accepted |
 | [0020](0020-pr-creation-and-look-before-posting.md) | PR step (final checks, gate on the live head, idempotent PR) and look-before-posting for every comment | Accepted |
+| [0021](0021-repo-declared-sandbox.md) | The repository declares its sandbox: `.odin/Dockerfile` (built from the default branch, cached by content hash) and `.odin/checks.toml`; no stack detection | Accepted |
 
 ## Template
 

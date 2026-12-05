@@ -1,11 +1,11 @@
 """The sandbox interface used by later chunks (developer agent, QA) and by test fakes (ADR-0014)."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
 from odin.sandbox.clone import CloneSource
-from odin.sandbox.detect import SandboxOverrides, StackProfile
+from odin.sandbox.environment import RepoEnvironment
 from odin.sandbox.gateway import GatewayLedger, GatewayUsage
 
 
@@ -18,7 +18,6 @@ class WorkspaceSpec:
     issue_number: int
     default_branch: str
     source: CloneSource
-    overrides: SandboxOverrides = field(default_factory=SandboxOverrides)
     # Start the run's LLM gateway with this budget in US dollars (ADR-0016): the task's budget
     # minus what it already spent. None = no gateway (no LLM access from the sandbox).
     llm_budget_usd: float | None = None
@@ -62,7 +61,9 @@ class Workspace(Protocol):
         ...
 
     @property
-    def profile(self) -> StackProfile: ...
+    def environment(self) -> RepoEnvironment:
+        """The repository's own image and ``checks.toml``, from its default branch (decision 31)."""
+        ...
 
     async def exec(self, command: str, *, timeout: float | None = None) -> ExecResult:
         """Run ``command`` with ``sh -c`` in the workspace directory. A non-zero exit or a
@@ -133,6 +134,8 @@ class Workspace(Protocol):
 
 class Sandbox(Protocol):
     async def create(self, spec: WorkspaceSpec) -> Workspace:
-        """Clone on the host, detect the stack, start the container and copy the tree in.
-        Raises ``SandboxInfraError`` (or ``CloneError``) on failure, leaving nothing behind."""
+        """Clone on the host, build (or reuse) the repository's image from its default branch's
+        ``.odin/``, start the container and copy the tree in. Raises ``RepoEnvironmentError`` when
+        the repository's files are missing or invalid or its image does not build (needs a human),
+        ``SandboxInfraError`` (or ``CloneError``) on other failures, leaving nothing behind."""
         ...

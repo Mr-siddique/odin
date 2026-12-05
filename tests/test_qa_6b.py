@@ -54,7 +54,7 @@ from tests.test_developer_infra import (
     _work,
     origin,  # noqa: F401  (fixture)
 )
-from tests.test_sandbox_docker import IMAGE, PREFIX, _create, _docker_available
+from tests.test_sandbox_docker import PREFIX, _create, _docker_available, write_odin_env
 
 docker_only = [
     pytest.mark.docker,
@@ -374,6 +374,7 @@ async def test_leftover_commit_works_in_the_sandbox(_: int, tmp_path: Path) -> N
     origin_dir.mkdir()
     sgit(origin_dir, "init", "-q", "-b", "main")
     (origin_dir / "README.md").write_text("hello\n")
+    write_odin_env(origin_dir)
     sgit(origin_dir, "add", "-A")
     sgit(origin_dir, "commit", "-q", "-m", "init")
     staging = tmp_path / "staging"
@@ -411,6 +412,7 @@ async def test_claude_code_binary_is_root_owned_and_not_replaceable(tmp_path: Pa
     origin_dir.mkdir()
     sgit(origin_dir, "init", "-q", "-b", "main")
     (origin_dir / "README.md").write_text("hello\n")
+    write_odin_env(origin_dir)
     sgit(origin_dir, "add", "-A")
     sgit(origin_dir, "commit", "-q", "-m", "init")
     staging = tmp_path / "staging"
@@ -562,6 +564,7 @@ async def rig_factory(tmp_path: Path) -> AsyncIterator[Any]:
         work.mkdir()
         _git(work, "init", "-q", "-b", "main")
         _hostile_repo(work)
+        write_odin_env(work)
         _git(work, "add", "-A")
         _git(work, "commit", "-q", "-m", "init")
         origin_path = tmp_path / "origin.git"
@@ -589,7 +592,7 @@ class TokenGitHub(FakeGitHub):
 
 
 async def _task(session: AsyncSession) -> Task:
-    repo = Repository(full_name="acme/demo", trigger_label="agent", sandbox_image=IMAGE)
+    repo = Repository(full_name="acme/demo", trigger_label="agent")
     session.add(repo)
     await session.flush()
     task = Task(
@@ -721,13 +724,12 @@ async def test_work_left_uncommitted_by_the_agent_is_committed_and_published(
 async def test_a_flood_of_refused_requests_does_not_hide_the_budget_refusal(rig_factory: Any, tmp_path: Path) -> None:
     from odin.agents.claude_code import budget_refused
     from odin.sandbox.clone import CloneSource as CS
-    from odin.sandbox.detect import SandboxOverrides
     from odin.sandbox.protocols import WorkspaceSpec
 
     rig: Rig = await rig_factory("true")
     spec = WorkspaceSpec(
         task_id=999_998, run_id="q" + uuid.uuid4().hex[:10], issue_number=5, default_branch="main",
-        source=CS(url=rig.origin.as_uri()), overrides=SandboxOverrides(image=IMAGE), llm_budget_usd=0.0001,
+        source=CS(url=rig.origin.as_uri()), llm_budget_usd=0.0001,
     )  # fmt: skip
     ws = await rig.deps.sandbox.create(spec)
     try:

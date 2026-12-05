@@ -27,11 +27,10 @@ from pydantic import SecretStr
 
 from odin.config import Settings
 from odin.sandbox.clone import CloneSource
-from odin.sandbox.detect import SandboxOverrides
 from odin.sandbox.docker import DockerSandbox, DockerWorkspace, SandboxConfig
 from odin.sandbox.gateway import DUMMY_API_KEY, GatewayConfig
 from odin.sandbox.protocols import WorkspaceSpec
-from tests.test_sandbox_docker import IMAGE, PREFIX, _docker_available, _git
+from tests.test_sandbox_docker import ENV_IMAGE, PREFIX, _docker_available, _git, write_odin_env
 
 pytestmark = [pytest.mark.docker, pytest.mark.skipif(not _docker_available(), reason="Docker is not available")]
 
@@ -95,6 +94,7 @@ def _origin(tmp_path: Path) -> Path:
     origin.mkdir()
     _git(origin, "init", "-q", "-b", "main")
     (origin / "README.md").write_text("hello\n")
+    write_odin_env(origin)
     _git(origin, "add", "-A")
     _git(origin, "commit", "-q", "-m", "init")
     return origin
@@ -110,6 +110,7 @@ def _settings(tmp_path: Path, **kw: Any) -> Settings:
         sandbox_cpus=1.0,
         sandbox_pids_limit=128,
         sandbox_label_prefix=PREFIX,
+        sandbox_env_image=ENV_IMAGE,
         # Pinned: these tests were written for the pre-chunk-7 defaults (Sonnet, $1).
         **({"default_model": "claude-sonnet-5-5", "task_budget_usd": 1.0} | kw),
     )
@@ -122,7 +123,6 @@ def _spec(origin: Path, budget: float | None, task_id: int = 999_998) -> Workspa
         issue_number=5,
         default_branch="main",
         source=CloneSource(url=origin.as_uri()),
-        overrides=SandboxOverrides(image=IMAGE),
         llm_budget_usd=budget,
     )
 

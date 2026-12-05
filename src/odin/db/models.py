@@ -49,14 +49,11 @@ class Repository(Base):
     # (``POST /api/repositories``), so this ORM default never decides a real repository's limit; it
     # only fills rows built directly (tests). Python-side only: no server default, no migration.
     max_fix_iterations: Mapped[int] = mapped_column(Integer, default=3)
-    # Repo-specific QA commands, e.g. {"lint": "ruff check .", "test": "pytest"}.
+    # Operator override of the repository's checks, e.g. {"lint": "ruff check .", "test": "pytest"}.
+    # Empty = the default branch's ``.odin/checks.toml`` ``[checks]`` (decision 31).
     checks: Mapped[dict[str, Any]] = mapped_column(default=dict)
     # GitHub App installation covering this repo, learned from webhook payloads (ADR-0010).
     installation_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
-    # Sandbox overrides (ADR-0014). None = auto-detect from the repository's marker files.
-    sandbox_image: Mapped[str | None] = mapped_column(String(255), nullable=True, default=None)
-    install_command: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
-    test_command: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
     # Per-task budget in US dollars (ADR-0016). None = ODIN_TASK_BUDGET_USD.
     budget_usd: Mapped[float | None] = mapped_column(Float, nullable=True, default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

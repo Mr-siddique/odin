@@ -30,6 +30,43 @@ Then point a GitHub webhook at `POST /webhooks/github`. Use content type `applic
 
 The GitHub App needs these repository permissions: **Issues: write** (comments), **Contents: write** (pushing `odin/issue-<n>`), **Pull requests: write** (opening the PR) and **Metadata: read**. Odin opens the PR ready for review once QA and the reviewer approve the same commit and its own final run of the checks passes. It never merges.
 
+### Prepare the target repository
+
+Odin starts work only when the repository's **default branch** has:
+
+- **An agent guide:** `CLAUDE.md`, `AGENTS.md`, `AGENT.md` or `.claude/CLAUDE.md`: a regular file (not a symlink) of at least 200 bytes. It describes the layout, conventions and checks.
+- **`.odin/Dockerfile`:** the sandbox image. Odin builds it with only `.odin/` as the build context. It must be Linux, have `git`, and work as an arbitrary non-root user.
+- **`.odin/checks.toml`:** the commands Odin runs on every commit, without ever starting the app:
+
+  ```toml
+  install = "uv sync --frozen"      # optional
+
+  [checks]
+  tests = "uv run pytest -q"
+  lint = "uv run ruff check ."
+  ```
+
+**Upgrading from an earlier version:** migration `0007` drops the per-repository `sandbox_image`, `install_command` and `test_command` overrides (their values are lost), and every repository needs `.odin/Dockerfile` and `.odin/checks.toml` on its default branch before its next task.
+
+Rules Odin enforces ([ADR-0021](docs/agents/decisions/0021-repo-declared-sandbox.md)):
+
+- Odin reads both files **only from the default branch**, never from its working branch, so its agents can't change their own environment or checks. The image is rebuilt when anything under `.odin/` changes and reused otherwise.
+- **The image:** Linux (glibc or musl), with `sh`, coreutils and `git`. Odin runs it as uid/gid 1000 (`ODIN_SANDBOX_UID`/`GID`; the user need not exist in `/etc/passwd`) with `HOME=/home/odin`, the repository at `/workspace` and `CI=true`, and replaces `ENTRYPOINT`/`CMD`. Install toolchains system-wide. `.odin/` may hold only regular files (at most 1000, 50 MiB in all). Builds get no secrets or build args.
+- **`checks.toml`:** only `install` (optional string) and a `[checks]` table of 1 to 20 `name = "command"` entries. Names use letters, digits, `.`, `_` and `-` (at most 64, starting with a letter or digit, not `install`). Each command is at most 4000 characters. Unknown keys are refused.
+- **Never run the app.** List only checks that finish without starting it: unit tests, lint, format and type checks, builds. No servers, emulators, simulators or browsers. iOS/Xcode builds need macOS and can't run in the Linux sandbox, so list only Linux-capable checks (SwiftLint, shared Kotlin/JS code).
+- Per-repository `checks` set by an operator through `/api/repositories` override the file's `[checks]`; the install command always comes from the file.
+
+The quickest way to create them is the setup script. Run it inside the target repository; it needs Claude Code and Docker:
+
+```bash
+cd /path/to/target-repo
+sh /path/to/odin/prompts/setup-target-repo.sh
+```
+
+The agent studies the repository and writes the three files. It then loops until a verifier passes: the verifier checks the files with Odin's rules, builds the image, and runs the install and every check as Odin will. Progress is kept in `.git/odin-setup/` (never committed), so running the script again resumes an unfinished setup. When it reports READY, review the files and commit them to the default branch. You can run the verifier yourself at any time with `sh /path/to/odin/prompts/verify-target-repo.sh`.
+
+The files are in [prompts/](prompts/): `setup-target-repo.md` is the prompt (usable with any coding agent), `verify-target-repo.sh` is the verifier, and `setup-target-repo.sh` is the launcher. If a file is missing or invalid when an issue is labelled, Odin comments on the issue with what to fix and blocks the task. Re-add the label once it's fixed.
+
 ### Before you enable Odin on a repository: keep CI secrets away from `odin/**`
 
 Odin's developer agent pushes its work to the branch `odin/issue-<n>` **in the same repository** (decision 21). The agent writes code that your CI may run (test scripts, build files, package manifests), and an issue could be written to steer it (prompt injection). Odin limits this: only repository insiders can trigger it, hidden HTML comments in issues are never shown to the agent, and pushes that change `.github/workflows/` are refused and stop the task. The remaining risk is yours to manage:
@@ -66,4 +103,5 @@ src/odin/
   api/           FastAPI routes (webhooks, dashboard API)
 migrations/      Alembic
 docs/agents/     guardrails, memory, decision records
+prompts/         target-repo setup: prompt, verifier, launcher (run in the user's own repository)
 ```

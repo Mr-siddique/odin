@@ -10,6 +10,7 @@ would also commit the step's pending writes and hide exactly the bugs these test
 """
 
 import asyncio
+import base64
 import json
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime, timedelta
@@ -33,6 +34,7 @@ from odin.domain.states import TaskState
 from odin.github.app_auth import GitHubAppAuth, GitHubAppAuthError
 from odin.orchestrator.comments import CLARIFICATION_MARKER
 from odin.services.tasks import record_event, transition
+from tests.conftest import DEFAULT_REPO_FILES
 from tests.test_intake_and_context import INSUFFICIENT, SUFFICIENT, ScriptedValidator
 
 StepFn = Callable[[AsyncSession, Task, Any], Awaitable[None]]
@@ -655,6 +657,9 @@ def private_pem() -> str:
     ).decode()
 
 
+REPO_FILES = DEFAULT_REPO_FILES
+
+
 class FakeGitHubHttp:
     """Serves token exchange, the issue, its comments and comment creation over MockTransport."""
 
@@ -687,6 +692,19 @@ class FakeGitHubHttp:
             return httpx.Response(200, json=[])
         if method == "GET" and path == "/repos/acme/shop/contents":  # agent-readiness gate (ADR-0015)
             return httpx.Response(200, json=[{"name": "AGENTS.md", "path": "AGENTS.md", "type": "file", "size": 900}])
+        repo_file = REPO_FILES.get(path.removeprefix("/repos/acme/shop/contents/"))
+        if method == "GET" and repo_file is not None:  # the repository's sandbox files (ADR-0021)
+            name = path.removeprefix("/repos/acme/shop/contents/")
+            return httpx.Response(
+                200,
+                json={
+                    "type": "file",
+                    "path": name,
+                    "size": len(repo_file),
+                    "encoding": "base64",
+                    "content": base64.b64encode(repo_file).decode(),
+                },
+            )
         if method == "POST" and path == "/repos/acme/shop/issues/7/comments":
             self.posted.append(json.loads(request.content)["body"])
             return httpx.Response(201, json={"id": 555})

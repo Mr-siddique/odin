@@ -25,11 +25,13 @@ from odin.github.client import GitHubGateway, IssueSnapshot, RepoFile
 from odin.github.writes import Posted, close_own_pull_request
 from odin.orchestrator.comments import (
     CLARIFICATION_MARKER,
+    code_span,
     comment_link,
     is_odin_identity,
     own_pull,
     post_and_record,
 )
+from odin.orchestrator.environment import check_repo_environment, render_missing_environment
 from odin.orchestrator.reminders import schedule_reminders
 from odin.sandbox.clone import branch_for_issue
 from odin.services.budget import budget_for, task_spend
@@ -156,17 +158,6 @@ def unsupported_reason_for(verdict: ContextVerdict) -> str:
     # retry hint into code (QA F1). Done here, not in ``_escape``, to keep ``questions_hash`` stable.
     reason = _plain(verdict.unsupported_reason, MAX_UNSUPPORTED_REASON_CHARS).replace("`", "'").rstrip(" .!?;:…")
     return _escape(reason) if reason else UNSUPPORTED_FALLBACK_REASON
-
-
-def code_span(text: str) -> str:
-    """Operator config (a label, a file path) as one inline code span, shown verbatim.
-
-    Only whitespace is collapsed (one line). CommonMark: a code span opened by N backticks may
-    contain shorter runs, so the fence is one longer than the longest run, padded if it has any."""
-    text = " ".join(text.split())
-    fence = "`" * (max((len(run) for run in re.findall(r"`+", text)), default=0) + 1)
-    pad = " " if "`" in text else ""
-    return f"{fence}{pad}{text}{pad}{fence}"
 
 
 def render_unsupported(reason: str, trigger_label: str) -> str:
@@ -299,30 +290,44 @@ async def run_context_validation(
         record_stale()
         return posted
 
-    # Agent-readiness gate (product decision 14, ADR-0015): zero tokens, so before the validator.
-    # Runs on every evaluation (re-trigger, reply, edit): a guide deleted later is caught too.
+    # Agent-readiness gate (product decision 14, ADR-0015; decision 31, ADR-0021): zero tokens, so
+    # before the validator. Runs on every evaluation (re-trigger, reply, edit): a guide or a sandbox
+    # file deleted later is caught too. Both parts are read first, so one comment lists everything
+    # that is missing.
+    docs_missing = False
+    found: list[RepoFile] = []
     if settings.agent_docs_required:
         found = await github.find_agent_docs(
             task.repository.full_name, settings.agent_docs_files, min_bytes=settings.agent_docs_min_bytes
         )
         ready = ready_docs(found, settings.agent_docs_min_bytes)
-        if not ready:
-            body = render_not_agent_ready(settings, task.repository.trigger_label)
-            # History only: reminders and repeat detection read kind == "question" rows.
-            posted = await post(body, "not_agent_ready")
-            comment_id = posted.comment_id
-            record_event(
-                session,
-                task,
-                "context.not_agent_ready_posted",
-                {"comment_id": comment_id, "found": _doc_list(found), "min_bytes": settings.agent_docs_min_bytes},
-            )
-            await transition(session, task, TaskState.BLOCKED, "repository has no agent guide")
-            return
-        # Chunk 6 (developer agent) reads these first. Sizes only; no content is downloaded.
-        # Recorded after the validator call: even ``session.add`` begins a session transaction,
-        # and none may be open during the LLM call (ADR-0012 step rule).
-        agent_docs_event = {"files": _doc_list(ready), "min_bytes": settings.agent_docs_min_bytes}
+        docs_missing = not ready
+        if ready:
+            # Chunk 6 (developer agent) reads these first. Sizes only; no content is downloaded.
+            # Recorded after the validator call: even ``session.add`` begins a session transaction,
+            # and none may be open during the LLM call (ADR-0012 step rule).
+            agent_docs_event = {"files": _doc_list(ready), "min_bytes": settings.agent_docs_min_bytes}
+    # Decision 31: ``.odin/Dockerfile`` and ``.odin/checks.toml`` on the default branch.
+    env_problems = await check_repo_environment(github, task, settings)
+    if docs_missing or env_problems:
+        parts: list[str] = []
+        if docs_missing:
+            parts.append(render_not_agent_ready(settings, task.repository.trigger_label).removeprefix(
+                f"{CLARIFICATION_MARKER}\n"))  # fmt: skip
+        if env_problems:
+            parts.append(render_missing_environment(settings, task, env_problems))
+        body = f"{CLARIFICATION_MARKER}\n" + "\n\n".join(parts)
+        # History only: reminders and repeat detection read kind == "question" rows.
+        posted = await post(body, "not_agent_ready")
+        event: dict[str, object] = {"comment_id": posted.comment_id, "environment_problems": env_problems}
+        if settings.agent_docs_required:
+            event |= {"found": _doc_list(found), "min_bytes": settings.agent_docs_min_bytes}
+        record_event(session, task, "context.not_agent_ready_posted", event)
+        reason = "repository has no agent guide" if docs_missing else "repository sandbox files missing or invalid"
+        if docs_missing and env_problems:
+            reason = "repository has no agent guide and no valid sandbox files"
+        await transition(session, task, TaskState.BLOCKED, reason)
+        return
 
     # Budget (product decision 15, ADR-0016): never start a paid call once the task's budget is
     # used up. Checked after the (free) readiness gate, whose refusal is the more useful message.

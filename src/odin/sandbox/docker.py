@@ -4,7 +4,9 @@ One container per task run, driven through the ``docker`` CLI with argv lists (n
 host, no SDK dependency). Flow of ``DockerSandbox.create``:
 
 1. Clone on the host into a fresh temp dir (``clone.py``: token only in git's env, hooks off).
-2. Detect the stack from the root entry names (pure) and apply the repository's overrides.
+2. The repository's own environment (decision 31, ``environment.py``): ``.odin/`` read from the
+   **default branch** of that pristine clone, ``checks.toml`` parsed, the image built from
+   ``.odin/Dockerfile`` (only ``.odin/`` as context) or reused from the cache by content hash.
 3. Pack the tree into a tar on the host (ownership rewritten to the sandbox user, symlinks kept
    as symlinks, special files dropped), then ``docker create`` the hardened container,
    ``docker cp -a`` the tar in and ``docker start`` it. The temp dir is deleted on every path.
@@ -12,7 +14,7 @@ host, no SDK dependency). Flow of ``DockerSandbox.create``:
 
 Hardening: non-root user, ``--cap-drop=ALL``, ``no-new-privileges``, pids/memory/cpu limits,
 ``--init``, **no** mounts, **no** Docker socket, **no** environment from the host (only constant
-``--env K=V`` values from the stack profile and the proxy variables), labels for cleanup and a
+``--env K=V`` values (``HOME``, ``CI``) and the proxy variables), labels for cleanup and a
 deterministic name per task run. Network (``network.py``): by default the container sits alone on
 its own ``--internal`` network and reaches the internet only through the egress proxy.
 
@@ -35,18 +37,12 @@ from pathlib import Path, PurePosixPath
 import structlog
 from pydantic import SecretStr
 
-from odin.config import IMAGE_PATTERN, Settings
+from odin.config import Settings
 from odin.redaction import redact_secrets
 from odin.sandbox.archive import single_regular_file as _single_regular_file
-from odin.sandbox.clone import CloneResult, HostGit, clone_repository, read_root_file
-from odin.sandbox.detect import (
-    PACKAGE_JSON_MAX_BYTES,
-    DetectionConfig,
-    StackProfile,
-    detect_stack,
-    resolve_profile,
-)
-from odin.sandbox.errors import SandboxError, SandboxInfraError
+from odin.sandbox.clone import CloneResult, HostGit, clone_repository
+from odin.sandbox.environment import EnvironmentConfig, RepoEnvironment, RepoEnvironments
+from odin.sandbox.errors import RepoEnvironmentError, SandboxError, SandboxInfraError
 from odin.sandbox.gateway import GatewayConfig, GatewayLedger, GatewayUsage, GatewayUsageSink, LlmGateways
 from odin.sandbox.network import NetworkConfig, SandboxNetworks
 from odin.sandbox.process import ProcessRunner, ProcResult, SubprocessRunner, docker_env
@@ -59,8 +55,6 @@ EXEC_MARKER_ENV = "ODIN_SANDBOX_EXEC"
 _EXPORT_PATH = "/tmp/odin-export.bundle"  # noqa: S108 - a path inside the container
 
 _RUN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,39}$")
-# Operator-supplied image reference: no whitespace, no leading '-' (never parsed as a flag).
-IMAGE_RE = re.compile(IMAGE_PATTERN)
 
 # Kills every process whose environment carries the exec marker ($1). Runs inside the container.
 _KILL_SCRIPT = (
@@ -117,7 +111,7 @@ class SandboxConfig:
     # The ``git --version`` check in every new container.
     probe_timeout_seconds: float
     tmp_dir: Path | None
-    detection: DetectionConfig
+    environment: EnvironmentConfig
     network: NetworkConfig
     # The per-run LLM gateway (ADR-0016); used only for specs with ``llm_budget_usd``.
     gateway: GatewayConfig | None = None
@@ -147,7 +141,7 @@ class SandboxConfig:
             max_age_seconds=settings.sandbox_max_age_seconds,
             probe_timeout_seconds=settings.sandbox_probe_timeout_seconds,
             tmp_dir=Path(settings.sandbox_tmp_dir) if settings.sandbox_tmp_dir else None,
-            detection=DetectionConfig.from_settings(settings),
+            environment=EnvironmentConfig.from_settings(settings),
             network=NetworkConfig.from_settings(settings),
             gateway=GatewayConfig.from_settings(settings),
         )
@@ -247,7 +241,7 @@ class DockerWorkspace:
         *,
         name: str,
         clone: CloneResult,
-        profile: StackProfile,
+        environment: RepoEnvironment,
         networks: SandboxNetworks | None = None,
         network: str | None = None,
         gateways: LlmGateways | None = None,
@@ -269,7 +263,7 @@ class DockerWorkspace:
         self._resumed = clone.resumed
         self._base_sha = clone.base_sha
         self._head_sha = clone.head_sha
-        self._profile = profile
+        self._environment = environment
         self._destroyed = False
 
     @property
@@ -293,8 +287,8 @@ class DockerWorkspace:
         return self._head_sha
 
     @property
-    def profile(self) -> StackProfile:
-        return self._profile
+    def environment(self) -> RepoEnvironment:
+        return self._environment
 
     def _exec_argv(self, *, interactive: bool = False, env: Mapping[str, str] | None = None) -> list[str]:
         argv = ["exec"]
@@ -623,6 +617,9 @@ class DockerSandbox:
         self.cli = DockerCli(config, self.runner, docker_env() if env is None else env)
         self.git = HostGit(self.runner, git=config.git, timeout=config.clone_timeout_seconds)
         self.clock = clock
+        self.environments = RepoEnvironments(
+            self.cli, self.git, config.environment, label_prefix=config.label_prefix, home=config.home_dir
+        )
         self.networks = SandboxNetworks(
             self.cli,
             config.network,
@@ -648,7 +645,7 @@ class DockerSandbox:
         self,
         name: str,
         task_id: int,
-        profile: StackProfile,
+        environment: RepoEnvironment,
         network: str | None = None,
         proxy: str | None = None,
         gateway: str | None = None,
@@ -675,12 +672,12 @@ class DockerSandbox:
         ]  # fmt: skip
         if cfg.storage_size:
             argv.append(f"--storage-opt=size={cfg.storage_size}")
-        env = {**profile.env, **self.networks.sandbox_env(proxy, [gateway] if gateway else [])}
+        env = {**environment.env, **self.networks.sandbox_env(proxy, [gateway] if gateway else [])}
         if gateway is not None and self.gateways is not None:
             env.update(self.gateways.sandbox_env(gateway))  # base URL + a dummy key, never the real one
         for key, value in env.items():
             argv += ["--env", f"{key}={value}"]
-        argv += ["--entrypoint", "sleep", "--", profile.image, "infinity"]
+        argv += ["--entrypoint", "sleep", "--", environment.image, "infinity"]
         return argv
 
     def _check_gateway_possible(self, spec: WorkspaceSpec) -> None:
@@ -697,8 +694,6 @@ class DockerSandbox:
     async def create(self, spec: WorkspaceSpec) -> DockerWorkspace:
         name = self.config.container_name(spec.task_id, spec.run_id)
         self._check_gateway_possible(spec)
-        if spec.overrides.image is not None and not IMAGE_RE.fullmatch(spec.overrides.image):
-            raise SandboxError("invalid sandbox image reference", transient=False)
         try:
             tmp = Path(tempfile.mkdtemp(prefix="odin-ws-", dir=self.config.tmp_dir))
         except OSError as exc:
@@ -718,13 +713,10 @@ class DockerSandbox:
                 default_branch=spec.default_branch,
                 home=home,
             )
-            package_json = (
-                read_root_file(clone.path, "package.json", PACKAGE_JSON_MAX_BYTES)
-                if "package.json" in clone.root_entries
-                else None
-            )
-            detected = detect_stack(clone.root_entries, self.config.detection, package_json=package_json)
-            profile = resolve_profile(detected, spec.overrides)
+            # Decision 31: from the default branch of the pristine clone, before any container exists.
+            work = tmp / "env"
+            work.mkdir()
+            environment = await self.environments.prepare(clone, source_url=spec.source.url, work=work)
             tar_path = tmp / "workspace.tar"
             await asyncio.to_thread(
                 build_workspace_tar,
@@ -766,7 +758,7 @@ class DockerSandbox:
                 )
             await self.cli.check(
                 "docker create",
-                self._create_argv(name, spec.task_id, profile, network, proxy, gateway),
+                self._create_argv(name, spec.task_id, environment, network, proxy, gateway),
                 timeout=self.config.create_timeout_seconds,
             )
             await self.cli.check("docker cp (workspace)", ["cp", "--archive", "-", f"{name}:/"], stdin=tar_path)
@@ -775,7 +767,7 @@ class DockerSandbox:
                 self.cli,
                 name=name,
                 clone=clone,
-                profile=profile,
+                environment=environment,
                 networks=self.networks,
                 network=network,
                 gateways=self.gateways,
@@ -784,17 +776,22 @@ class DockerSandbox:
                 run_id=spec.run_id,
             )
             probe = await ws.exec("git --version", timeout=self.config.probe_timeout_seconds)
+            if probe.timed_out:
+                # A slow or overloaded host, not proof the image lacks git: transient (QA-10 F2).
+                raise SandboxInfraError(f"the git probe in {name} timed out")
             if not probe.ok:
-                raise SandboxInfraError(f"image {profile.image} has no working git")
+                # The repository's image (decision 31): its problem, not Odin's; never retried.
+                reason = "the built image has no working `git` (Odin needs `sh` and `git` in it)"
+                raise RepoEnvironmentError("build_failed", f"image {environment.tag} has no working git",
+                                           reason=reason, log_tail=_tail((probe.stdout + probe.stderr).encode()),
+                                           image=environment.tag)  # fmt: skip
             log.info(
                 "sandbox.created",
                 container=name,
                 task_id=spec.task_id,
-                image=profile.image,
-                stack_name=profile.stack.value,
-                variant=profile.variant,
-                markers=list(profile.markers),
-                overridden=list(profile.overridden),
+                image=environment.image,
+                image_tag=environment.tag,
+                image_built=environment.built,
                 branch=clone.branch,
                 resumed=clone.resumed,
                 network_mode=self.config.network.mode,

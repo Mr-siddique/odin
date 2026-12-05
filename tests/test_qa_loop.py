@@ -59,7 +59,6 @@ from odin.github.client import IssueSnapshot
 from odin.orchestrator.agent_run import findings_list
 from odin.orchestrator.develop import DeveloperDeps, run_development
 from odin.orchestrator.qa import QA_OUTCOME_CHECKPOINT, QA_STARTED_CHECKPOINT, run_qa
-from odin.sandbox.detect import Stack, StackProfile
 from odin.sandbox.errors import SandboxInfraError
 from odin.sandbox.protocols import ExecResult, WorkspaceSpec
 from odin.sandbox.push import PushResult
@@ -71,7 +70,7 @@ from tests.conftest import API_TOKEN
 
 HEAD = dev.EARLIER  # the fake workspace's head on a resumed branch
 TIP2 = "e" * 40
-TEST_CMD = "uv run pytest -q"  # the fake workspace's detected test command
+TEST_CMD = "uv run pytest -q"  # the fake workspace's check (the default branch's .odin/checks.toml)
 
 
 @pytest.fixture
@@ -99,15 +98,14 @@ class LoopScript(dev.Script):
     # Exit codes and output of commands Odin runs (checks), by command.
     check_exit: dict[str, int] = field(default_factory=dict)
     check_output: str = ""
-    test_command: str | None = TEST_CMD
+    test_command: str = TEST_CMD
 
 
 class LoopWorkspace(dev.FakeWorkspace):
     def __init__(self, spec: WorkspaceSpec, script: LoopScript) -> None:
         super().__init__(spec, script)
         self.loop = script
-        self.profile = StackProfile(stack=Stack.PYTHON, image="python:3.12", install_command="uv sync",
-                                    test_command=script.test_command)  # fmt: skip
+        self.environment = dev.fake_environment({"tests": script.test_command})
         self.claude_ran = False
         self.reset_commands: list[str] = []
         self.exported = 0
@@ -293,9 +291,11 @@ def test_step_models_fall_back_to_the_default_model() -> None:
         {"qa_model": "Bad Model"},
         # The sandbox runs the QA model: an explicit allow-list must contain it.
         {"developer_allowed_models": ("claude-haiku-5-5",), "qa_model": "claude-sonnet-5-5"},
-        {"qa_checks": {"bad name": "pytest"}},
-        {"qa_checks": {"tests": ""}},
-        {"qa_checks": {f"c{i}": "true" for i in range(21)}},
+        {"repo_env_comment": "{problems} {secret}"},
+        {"sandbox_build_failed_comment": "{reason!r}"},
+        {"repo_env_dir": "../x"},
+        {"repo_checks_file": "a/b.toml"},
+        {"sandbox_env_image": "Odin Env"},
         {"qa_round_limit_comment": "{findings} {secret}"},
         {"qa_environment_comment": "{checks!r}"},
     ],
@@ -328,12 +328,13 @@ def test_haiku_is_priced_by_prompt_length_tier() -> None:
 
 
 def test_checks_resolution_order() -> None:
-    assert resolve_checks({"lint": "ruff check ."}, {"tests": "pytest"}, "npm test") == {"lint": "ruff check ."}
-    assert resolve_checks({}, {"tests": "pytest"}, "npm test") == {"tests": "pytest"}
-    assert resolve_checks(None, {}, " npm test ") == {"tests": "npm test"}
-    assert resolve_checks({}, {}, None) == {} and resolve_checks({}, {}, "  ") == {}
+    """Operator's ``Repository.checks`` (non-empty) wins, else the repository's ``.odin/checks.toml``."""
+    assert resolve_checks({"lint": "ruff check ."}, {"tests": "pytest"}) == {"lint": "ruff check ."}
+    assert resolve_checks({}, {"tests": "pytest"}) == {"tests": "pytest"}
+    assert resolve_checks(None, {"tests": "pytest"}) == {"tests": "pytest"}
+    assert resolve_checks({}, {}) == {}
     with pytest.raises(ValueError):
-        resolve_checks({"x": 3}, {}, None)  # a stored value that is not a command
+        resolve_checks({"x": 3}, {"tests": "pytest"})  # a stored value that is not a command: no fallback
     assert validate_checks({"type-check": " mypy src "}) == {"type-check": "mypy src"}
 
 
@@ -614,17 +615,25 @@ async def test_qa_turn_limit_stops_with_a_comment(sm: async_sessionmaker[AsyncSe
     assert "its QA limit of 100 agent turns" in body
 
 
-async def test_no_checks_blocks_before_any_agent_runs(sm: async_sessionmaker[AsyncSession], settings: Settings) -> None:
-    rig = _rig(LoopScript(test_command=None))
+async def test_invalid_operator_checks_block_before_any_agent_runs(
+    sm: async_sessionmaker[AsyncSession], settings: Settings
+) -> None:
+    """Decision 31: invalid operator checks never fall back to the repository's file."""
+    rig = _rig(LoopScript())
     task_id = await _seed_qa(sm)
+    async with sm() as s:
+        task = await dev._load(s, task_id)
+        task.repository.checks = {"bad name": "pytest"}
+        await s.commit()
     await _qa(sm, task_id, rig, settings)
     assert (await dev._state(sm, task_id)).state is TaskState.BLOCKED
     (body,) = rig.github.posted
-    assert "no check command" in body and "`agent`" in body
+    assert "check commands configured for this repository" in body and "`agent`" in body
+    assert TEST_CMD not in [c for c, _ in rig.ws.commands]
     assert not rig.ws.claude_ran and rig.ws.destroyed == 1
 
 
-async def test_configured_checks_win_over_the_stack_command(
+async def test_operator_checks_override_the_repository_file(
     sm: async_sessionmaker[AsyncSession], settings: Settings
 ) -> None:
     rig = _rig(LoopScript(report=raw(report())))
@@ -633,11 +642,11 @@ async def test_configured_checks_win_over_the_stack_command(
         task = await dev._load(s, task_id)
         task.repository.checks = {"lint": "ruff check .", "types": "mypy src"}
         await s.commit()
-    await _qa(sm, task_id, rig.__class__(**vars(rig)), settings.model_copy(update={"qa_checks": {"x": "never"}}))
+    await _qa(sm, task_id, rig.__class__(**vars(rig)), settings)
     commands = [c for c, _ in rig.ws.commands]
-    assert (
-        "ruff check ." in commands and "mypy src" in commands and TEST_CMD not in commands and "never" not in commands
-    )
+    # The install command still comes from the file; the file's checks are replaced.
+    assert "ruff check ." in commands and "mypy src" in commands and TEST_CMD not in commands
+    assert commands.index("uv sync") < commands.index("ruff check .")
 
 
 async def test_environment_problem_blocks_instead_of_a_fix_round(

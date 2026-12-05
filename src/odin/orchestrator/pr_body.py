@@ -18,7 +18,7 @@ from odin.domain.developer import check_template
 from odin.domain.pr import BODY_PLACEHOLDERS
 from odin.domain.qa import CheckRun, PriorFinding, rounds_text
 from odin.orchestrator.agent_run import inert
-from odin.orchestrator.context import code_span
+from odin.orchestrator.comments import code_span
 
 TRUNCATED_NOTE = "\n\n_The rest of this description was cut to fit GitHub's limit; Odin's task log has it all._"
 _SHA = re.compile(r"^[0-9a-f]{7,64}$")
@@ -105,13 +105,21 @@ def _requirements(reqs: Mapping[str, Any] | None, n: int) -> str:
     return "\n\n".join(parts) or "_None recorded._"
 
 
-def _files(files: Sequence[ChangedFile] | None, n: int) -> str:
+def _files(files: Sequence[ChangedFile] | None, n: int, env_dir: str) -> str:
     if files is None:
         return "_Odin could not read the list of changed files; see the pull request's Files tab._"
     if not files:
         return "_No file changes found against the default branch._"
     lines = [f"- {FILE_STATUS[f.status]}: {code_span(f.path[:300])}" for f in files[:n]]
-    return _capped(lines, len(files), n, "files")
+    text = _capped(lines, len(files), n, "files")
+    if any(f.path == env_dir or f.path.startswith(env_dir + "/") for f in files):
+        # Lead decision (QA-10 F4): the human merge is the control; make it hard to miss.
+        text = (
+            f"**This pull request changes Odin's sandbox or checks ({code_span(env_dir)}).** Once merged, "
+            "Odin builds every task's environment and runs every check from these files: review them "
+            "carefully.\n\n" + text
+        )
+    return text
 
 
 def _check_line(name: Any, command: Any, passed: bool, agent: bool) -> str:
@@ -200,7 +208,7 @@ def render_body(settings: Settings, inputs: PrBodyInputs) -> str:
         "link": f"{settings.pr_issue_keyword} #{inputs.issue_number}",
         "summary": _summary(inputs.developer_summary, settings.pr_summary_max_chars),
         "requirements": _requirements(inputs.requirements, n),
-        "files": _files(inputs.files, n),
+        "files": _files(inputs.files, n, settings.repo_env_dir),
         "checks": _checks(inputs, n),
         "qa": _outcome("Odin's QA agent", inputs.qa_report, "qa", inputs.head_sha, nb_qa),
         "review": _outcome(
