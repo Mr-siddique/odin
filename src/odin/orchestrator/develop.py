@@ -3,7 +3,7 @@ issue (or answers QA's open findings) in the task's sandbox and Odin publishes `
 
 Flow of ``run_development`` (state IMPLEMENTING or FIXING; caller commits):
 
-0. Fix round (ADR-0018): when the latest QA round left blocking findings open (``LoopContext``, read
+0. Fix round (ADR-0018/0019): when QA or the reviewer left blocking findings open (``LoopContext``, read
    by the runner), the prompt carries only those findings with their reasoning (spec §8) and Odin's
    rules ask for one answer per finding (fixed / disputed + why) in ``.git/odin/responses.json``,
    which Odin validates (``domain.qa.parse_responses``) and stores on the findings for QA's next
@@ -72,23 +72,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from odin.agents.claude_code import (
     PROMPT_FILE,
     RESPONSES_FILE,
-    STREAM_TAIL_FILE,
     SYSTEM_FILE,
-    TAIL_COMMAND,
     StreamSummary,
     budget_refused,
     classify_run,
     claude_command,
     commit_leftovers_command,
     fix_rules,
-    parse_stream,
-    result_text,
     resumed_note,
     system_prompt,
     user_prompt,
 )
 from odin.agents.claude_qa import remove_file_command
-from odin.agents.usage import report_usage
 from odin.config import Settings
 from odin.db.models import Clarification, Task
 from odin.domain.agent_docs import ready_docs
@@ -106,13 +101,13 @@ from odin.domain.qa import FindingResponse, InvalidAgentFile, PriorFinding, pars
 from odin.domain.states import TaskState
 from odin.failures import classify_failure
 from odin.github.client import GitHubGateway
+from odin.orchestrator.agent_run import cleanup_workspace, gateway_events, read_stream, report_gateway_usage
 from odin.orchestrator.comments import CLARIFICATION_MARKER
 from odin.orchestrator.context import code_span, trusted_view
 from odin.redaction import printable, redact_secrets
 from odin.sandbox.clone import CloneSource, branch_for_issue, github_clone_source
 from odin.sandbox.detect import SandboxOverrides
 from odin.sandbox.errors import SandboxError, SandboxSecurityError
-from odin.sandbox.gateway import GatewayUsage
 from odin.sandbox.protocols import ExecResult, Sandbox, Workspace, WorkspaceSpec
 from odin.sandbox.push import REJECTION_KINDS, BranchPublisher, PushRejected, PushResult
 from odin.services.budget import budget_for
@@ -121,6 +116,9 @@ from odin.services.findings import LoopContext, record_responses
 from odin.services.tasks import ensure_not_superseded, record_event, transition
 
 log = structlog.get_logger()
+
+# Usage role and log prefix of the developer agent.
+ROLE = "developer"
 
 
 class ToolInstaller(Protocol):
@@ -207,7 +205,7 @@ class RunReport:
 def new_run_id(claim_version: int, prefix: str = "d") -> str:
     """Unique per attempt: gateway usage records are identified by ``(task, run_id, seq)``, so a
     retry must never reuse an earlier attempt's run id (its records would be taken as duplicates).
-    ``prefix``: ``d`` developer, ``q`` QA."""
+    ``prefix``: ``d`` developer, ``q`` QA, ``r`` reviewer."""
     return f"{prefix}{claim_version}-{uuid.uuid4().hex[:10]}"
 
 
@@ -227,8 +225,8 @@ async def run_development(
     infrastructure before Claude Code starts, ``TaskSuperseded`` when the task changed before a
     comment or state change. Caller commits.
 
-    ``loop``: earlier QA rounds (``services.findings.load_loop_context``, read by the runner); its
-    open findings make this a fix round.
+    ``loop``: earlier QA and review rounds (``services.findings.load_loop_context``, read by the
+    runner); its open findings (both sources) make this a fix round.
 
     ``checkpoint``: what an earlier attempt of this step saved (``services.checkpoints``). An
     outcome checkpoint means the run and its push are done (only the comment and the state change
@@ -631,13 +629,6 @@ def _record_branch(task: Task, pushed: PushResult | None) -> None:
         task.head_sha = pushed.tip
 
 
-async def _report_usage(records: Sequence[GatewayUsage], role: str = "developer") -> float:
-    """Report every gateway record (idempotent downstream). Returns the run's total so far."""
-    for record in records:
-        await report_usage(record.as_agent_usage(role))
-    return sum(r.cost_usd for r in records)
-
-
 async def _run_in_sandbox(
     deps: DeveloperDeps,
     spec: WorkspaceSpec,
@@ -683,7 +674,7 @@ async def _run_in_sandbox(
         # Shielded: a cancellation (supersession, shutdown) must not skip the cleanup. ``destroy``
         # collects the gateway's records before removing it; they are reported again (no-op for
         # the ones already recorded, ``record_usage`` dedups).
-        await asyncio.shield(_cleanup(ws))
+        await asyncio.shield(cleanup_workspace(ws, ROLE, ROLE))
 
 
 def _exited_cleanly(res: ExecResult | None) -> bool:
@@ -693,9 +684,9 @@ def _exited_cleanly(res: ExecResult | None) -> bool:
 async def _after_run(
     ws: Workspace, res: ExecResult, settings: Settings, bundle: Path, findings: Sequence[PriorFinding] = ()
 ) -> RunReport:
-    summary, text = await _read_stream(ws, settings.qa_summary_max_chars)
+    summary, text = await read_stream(ws, settings.qa_summary_max_chars, ROLE)
     responses, responses_error = await _read_responses(ws, settings, findings) if findings else (None, None)
-    events = await _gateway_events(ws)  # diagnostics only
+    events = await gateway_events(ws, ROLE)  # diagnostics only
     leftovers = await ws.exec(commit_leftovers_command(settings), timeout=settings.sandbox_docker_timeout_seconds)
     if not leftovers.ok and leftovers.exit_code != 3:
         log.warning(
@@ -716,11 +707,11 @@ async def _after_run(
         export_error = printable(redact_secrets(f"{type(exc).__name__}: {exc}"))[:500]
         has_bundle = False
     # One read of the gateway's usage file: the spend and its durable budget stop. If it cannot be
-    # read now, the spend is reported after ``destroy`` (``_cleanup``).
+    # read now, the spend is reported after ``destroy`` (``cleanup_workspace``).
     cost, over_budget = 0.0, False
     try:
         ledger = await ws.llm_ledger()
-        cost = await _report_usage(ledger.usage)
+        cost = await report_gateway_usage(ledger.usage, ROLE)
         over_budget = budget_refused(ledger.budget_stop)
     except SandboxError:
         log.warning("developer.ledger_unreadable", container=ws.name, exc_info=True)
@@ -789,7 +780,7 @@ async def _salvage(
     end = RunEnd.COMPLETED if _exited_cleanly(exited) else RunEnd.FAILED
     try:
         ledger = await ws.llm_ledger()
-        cost = await _report_usage(ledger.usage)
+        cost = await report_gateway_usage(ledger.usage, ROLE)
         if budget_refused(ledger.budget_stop):
             # The gateway's durable budget stop is the real end of the run; a later read failing
             # does not make it "an error" (decision 20 wins).
@@ -811,42 +802,6 @@ async def _salvage(
         error=printable(redact_secrets(f"{type(exc).__name__}: {exc}"))[:500],
         export_error=export_error,
     )
-
-
-async def _cleanup(ws: Workspace, role: str = "developer") -> None:
-    await ws.destroy()
-    try:
-        await _report_usage(await ws.llm_usage(), role)
-    except Exception:
-        log.error("developer.usage_after_destroy_failed", container=ws.name, exc_info=True)
-
-
-async def _read_stream(ws: Workspace, text_limit: int) -> tuple[StreamSummary | None, str]:
-    """Claude Code's result from its event stream (empty if there is none; None if the sandbox
-    failed while reading it, review 22 L5) and its closing message (``result_text``, for the next
-    agent)."""
-    try:
-        tail = await ws.exec(TAIL_COMMAND)
-        if not tail.ok:
-            return StreamSummary(), ""
-        data = await ws.read_file(STREAM_TAIL_FILE)
-    except FileNotFoundError:
-        return StreamSummary(), ""
-    except SandboxError:
-        log.warning("developer.stream_unreadable", container=ws.name, exc_info=True)
-        return None, ""
-    lines = data.decode("utf-8", "replace").splitlines()
-    return parse_stream(lines), result_text(lines, text_limit)
-
-
-async def _gateway_events(ws: Workspace) -> list[dict[str, object]]:
-    """The gateway's recent log events, for the run's event payload only (refusals, stripped
-    betas); never a decision (the sandbox can flood the log; see ``budget_refused``)."""
-    try:
-        return await ws.llm_gateway_events()
-    except SandboxError as exc:
-        log.warning("developer.gateway_events_unreadable", container=ws.name, error=str(exc))
-        return []
 
 
 def _commands_hint(ws: Workspace, checks: Mapping[str, str] | None = None) -> str:

@@ -86,6 +86,16 @@ FAILURE_REASONS = {
         "its branch no longer points at the commit Odin's developer pushed (someone else pushed to it), and "
         "Odin only approves the commit it made"
     ),
+    # The senior review step (chunk 8, ADR-0019).
+    "reviewer_error": "the senior reviewer agent (Claude Code) ended with an error",
+    "reviewer_interrupted": (
+        "its review was interrupted (the worker stopped or lost the task while the reviewer agent was working)"
+    ),
+    "reviewer_report_invalid": "the senior reviewer agent did not produce a valid report",
+    "qa_approval_missing": (
+        "its senior review only starts on a commit Odin's QA approved for the current requirements, and the "
+        "branch's commit has no such approval"
+    ),
 }
 
 # ``{reason}`` of the push-rejected comment, per ``sandbox.push.REJECTION_KINDS``: fixed phrases, never

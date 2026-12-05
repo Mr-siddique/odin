@@ -1,18 +1,22 @@
 # ruff: noqa: S603, S607, S108, ASYNC221
-"""End-to-end test of the developer <-> QA loop (chunk 7, ADR-0018) with the **pinned real Claude
-Code** in real sandboxes, through the real per-run LLM gateway, against a **recording fake Anthropic
-upstream** (scripted answers; no real API call, ever), publishing to a local bare "GitHub".
+"""End-to-end test of the developer -> QA -> reviewer loop (chunks 7/8, ADR-0018, ADR-0019) with the
+**pinned real Claude Code** in real sandboxes, through the real per-run LLM gateway, against a
+**recording fake Anthropic upstream** (scripted answers; no real API call, ever), publishing to a
+local bare "GitHub".
 
-developer run -> QA requests changes -> developer fix (answers the finding) -> QA approves ->
-REVIEW_IN_PROGRESS, the branch pushed after each developer round.
+developer run -> QA requests changes -> developer fix (answers QA's finding) -> QA approves ->
+the reviewer requests changes -> developer fix (answers the reviewer's finding) -> QA approves ->
+the reviewer approves -> APPROVED, the branch pushed after each developer round, both final
+approvals on the same commit.
 
 Marked ``docker`` and ``online`` like ``tests/test_developer_docker.py`` (whose fixtures and helpers
 this file reuses). Run with ``uv run pytest -q -m "docker or online"``.
 
 The fake picks its scripted ``tool_use`` from what it sees in the first request of a Claude Code
-session: Odin's QA rules ("Odin QA run") with or without earlier findings in the task, the fix-round
-rules ("## Fix round"), or else the first developer run. Every request carrying a tool result gets a
-text ``end_turn``. The QA "agent" writes its report with the commit it finds at HEAD.
+session: Odin's QA rules ("Odin QA run"), the reviewer's ("Odin senior review") or the fix-round
+rules ("## Fix round"), told apart by the earlier findings in the task; else the first developer
+run. Every request carrying a tool result gets a text ``end_turn``. The QA and review "agents" write
+their reports with the commit they find at HEAD.
 """
 
 import dataclasses
@@ -30,9 +34,11 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from odin.db.models import Approval, Finding
+from odin.domain.gates import ApprovalKind
 from odin.domain.states import TaskState
 from odin.orchestrator.develop import DeveloperDeps, new_run_id, run_development
 from odin.orchestrator.qa import run_qa
+from odin.orchestrator.review import run_review
 from odin.sandbox.claude_code import ClaudeCodeConfig, ClaudeCodeInstaller
 from odin.sandbox.clone import CloneSource
 from odin.sandbox.docker import DockerSandbox, SandboxConfig
@@ -40,7 +46,7 @@ from odin.sandbox.gateway import DUMMY_API_KEY, GatewayConfig, gateway_dockerfil
 from odin.sandbox.network import ensure_image
 from odin.sandbox.push import HostBranchPublisher
 from odin.services.budget import USAGE_EVENT
-from odin.services.findings import load_loop_context
+from odin.services.findings import load_loop_context, pr_gate
 from tests.conftest import FakeGitHub
 from tests.test_developer_docker import (
     KEY,
@@ -69,25 +75,37 @@ FINDING = {"id": "f1", "severity": "blocking", "category": "requirement",
            "summary": "hello.txt does not greet the world", "file": "hello.txt", "line": 1,
            "evidence": "hello.txt:1 reads hello from odin", "requirement_ref": "Say hello world",
            "reasoning": "The issue asks for hello world.", "suggestion": "Write hello world."}
+REVIEW_FINDING = {"id": "review-r1", "severity": "blocking", "category": "maintainability",
+                  "summary": "README does not mention hello.txt", "file": "README.md", "line": 1,
+                  "evidence": "README.md:1 only says hello", "requirement_ref": "Add hello.txt",
+                  "reasoning": "New files should be documented.", "suggestion": "Mention hello.txt in README.md."}
 REQUEST_CHANGES = {"checks": [], "decision": "changes_requested", "findings": [FINDING]}
+REVIEW_CHANGES = {"checks": [], "decision": "changes_requested", "findings": [REVIEW_FINDING]}
 APPROVE = {"checks": [], "decision": "approve", "findings": []}
 RESPONSES = {"responses": [{"finding_id": "f1", "status": "fixed", "explanation": "hello.txt says hello world."}]}
+REVIEW_RESPONSES = {"responses": [{"finding_id": "review-r1", "status": "fixed",
+                                   "explanation": "README.md mentions hello.txt."}]}
 
 
-def report_command(report):
-    # The QA agent reports on the commit it finds at HEAD (Odin gives it in the prompt too).
+def report_command(report, name="qa-report.json"):
+    # The agent reports on the commit it finds at HEAD (Odin gives it in the prompt too).
     body = json.dumps(report)[1:]  # without the opening brace: the sha goes first
     return ("mkdir -p .git/odin && sha=$(git rev-parse HEAD) && printf '{\"commit_sha\": \"%s\", %s' "
-            "\"$sha\" '" + body + "' > .git/odin/qa-report.json && echo reported")
+            "\"$sha\" '" + body + "' > .git/odin/" + name + " && echo reported")
 
 
 COMMANDS = {
     "develop": ("printf 'hello from odin\\n' > hello.txt && git add hello.txt"
                 " && git commit -q -m 'Add hello.txt' && echo committed"),
     "qa1": report_command(REQUEST_CHANGES),
-    "fix": ("printf 'hello world\\n' > hello.txt && git commit -q -am 'Greet the world'"
-            " && printf '%s' '" + json.dumps(RESPONSES) + "' > .git/odin/responses.json && echo fixed"),
+    "fix1": ("printf 'hello world\\n' > hello.txt && git commit -q -am 'Greet the world'"
+             " && printf '%s' '" + json.dumps(RESPONSES) + "' > .git/odin/responses.json && echo fixed"),
     "qa2": report_command(APPROVE),
+    "review1": report_command(REVIEW_CHANGES, "review-report.json"),
+    "fix2": ("printf 'hello.txt greets the world\\n' >> README.md && git commit -q -am 'Document hello.txt'"
+             " && printf '%s' '" + json.dumps(REVIEW_RESPONSES) + "' > .git/odin/responses.json && echo fixed"),
+    "qa3": report_command(APPROVE),
+    "review2": report_command(APPROVE, "review-report.json"),
 }
 
 
@@ -137,10 +155,14 @@ class H(BaseHTTPRequestHandler):
             isinstance(c, dict) and c.get("type") == "tool_result" for c in content)
         tools = [t.get("name") for t in body.get("tools") or []]
         system, task = json.dumps(body.get("system")), json.dumps(msgs[:1])
+        # Earlier findings in the task: none (first rounds), QA's f1, or the reviewer's review-r1.
+        reviewed = "review-r1" in task
         if "Odin QA run" in system:
-            role = "qa2" if "Earlier QA findings" in task else "qa1"
+            role = "qa3" if reviewed else "qa2" if "open_findings" in task else "qa1"
+        elif "Odin senior review" in system:
+            role = "review2" if reviewed else "review1"
         elif "## Fix round" in system:
-            role = "fix"
+            role = "fix2" if reviewed else "fix1"
         else:
             role = "develop"
         print(json.dumps({"path": self.path, "x_api_key": self.headers.get("x-api-key"),
@@ -199,7 +221,7 @@ class LoopRig:
 async def loop_rig(tmp_path: Path) -> AsyncIterator[LoopRig]:
     settings = _settings(
         tmp_path, qa_timeout_seconds=600, qa_max_turns=10, qa_check_timeout_seconds=60,
-        qa_checks={"hello": "test -s hello.txt"},
+        qa_checks={"hello": "test -s hello.txt"}, reviewer_timeout_seconds=600, reviewer_max_turns=10,
     )  # fmt: skip
     fake = await _start_loop_fake(settings)
     try:
@@ -239,7 +261,7 @@ def _show(origin: Path, rev: str, path: str) -> str:
                           check=True).stdout  # fmt: skip
 
 
-async def test_developer_qa_fix_qa_loop_end_to_end(
+async def test_developer_qa_reviewer_loop_end_to_end(
     loop_rig: LoopRig, session: AsyncSession, sessionmaker: async_sessionmaker[AsyncSession]
 ) -> None:
     rig = loop_rig
@@ -267,49 +289,71 @@ async def test_developer_qa_fix_qa_loop_end_to_end(
         await session.commit()
         states.append(task.state)
 
-    await develop()
-    assert task.state is TaskState.QA_IN_PROGRESS, await _events(session, task, "developer.completed")
-    await qa()
-    assert task.state is TaskState.FIXING, (
-        await _events(session, task, "qa.failed"),
-        await _events(session, task, "qa.changes_requested"),
-        github.posted,
-    )
-    await develop()
-    assert task.state is TaskState.QA_IN_PROGRESS, await _events(session, task, "developer.completed")
-    await qa()
+    async def review() -> None:
+        loop = await load_loop_context(session, task.id)
+        await session.commit()
+        with _sink(sessionmaker, task.id, rig.settings):
+            await run_review(session, task, github, rig.deps, rig.settings, spent_usd=0.0,
+                             run_id=new_run_id(task.version, prefix="r"), loop=loop)  # fmt: skip
+        await session.commit()
+        states.append(task.state)
 
-    assert states == [TaskState.QA_IN_PROGRESS, TaskState.FIXING, TaskState.QA_IN_PROGRESS,
-                      TaskState.REVIEW_IN_PROGRESS], (states, github.posted)  # fmt: skip
+    async def events() -> list[Any]:
+        return [await _events(session, task, k) for k in ("developer.completed", "qa.failed", "review.failed")]
+
+    for step in (develop, qa, develop, qa, review, develop, qa, review):
+        await step()
+        assert task.state not in (TaskState.BLOCKED, TaskState.FAILED), (states, await events(), github.posted)
+
+    assert states == [
+        TaskState.QA_IN_PROGRESS, TaskState.FIXING, TaskState.QA_IN_PROGRESS, TaskState.REVIEW_IN_PROGRESS,
+        TaskState.FIXING, TaskState.QA_IN_PROGRESS, TaskState.REVIEW_IN_PROGRESS, TaskState.APPROVED,
+    ], (states, github.posted)  # fmt: skip
     assert github.posted == []
-    # Decision 26: the branch was pushed after each developer round; the fix is on top of the first.
-    first, second = tips
-    assert first is not None and second is not None and first != second
+    # Decision 26: the branch was pushed after each developer round; each fix is on top of the last.
+    first, second, third = tips
+    assert first is not None and second is not None and third is not None and len({first, second, third}) == 3
     assert _show(rig.origin, first, "hello.txt") == "hello from odin\n"
     assert _show(rig.origin, second, "hello.txt") == "hello world\n"
-    assert task.head_sha == second and task.fix_iterations == 1 and task.branch_name == "odin/issue-5"
+    assert "hello.txt greets the world" in _show(rig.origin, third, "README.md")
+    assert task.head_sha == third and task.fix_iterations == 2 and task.branch_name == "odin/issue-5"
 
-    # G2: the QA verdicts are bound to the commits QA tested and the requirements version.
+    # G2: every verdict is bound to the commit checked and the requirements version; the final QA
+    # and review approvals are on the same commit, and the gate allows it.
     approvals = list((await session.execute(select(Approval).where(Approval.task_id == task.id)
                                             .order_by(Approval.id))).scalars())  # fmt: skip
-    assert [(a.commit_sha, a.approved) for a in approvals] == [(first, False), (second, True)]
+    assert [(a.kind, a.commit_sha, a.approved) for a in approvals] == [
+        (ApprovalKind.QA, first, False), (ApprovalKind.QA, second, True), (ApprovalKind.REVIEW, second, False),
+        (ApprovalKind.QA, third, True), (ApprovalKind.REVIEW, third, True),
+    ]  # fmt: skip
     assert all(a.requirements_version == task.requirements_version for a in approvals)
-    assert [c["name"] for c in approvals[1].report["odin_checks"]] == ["hello"]
-    assert approvals[1].report["odin_checks"][0]["passed"] is True
-    # The finding went to the developer, was answered and resolved on the fix commit.
-    (f1,) = (await session.execute(select(Finding).where(Finding.task_id == task.id))).scalars()
-    assert (f1.key, f1.status, f1.resolved_in_sha, f1.response_status) == ("f1", "resolved", second, "fixed")
+    assert [c["name"] for c in approvals[3].report["odin_checks"]] == ["hello"]
+    assert approvals[3].report["odin_checks"][0]["passed"] is True
+    assert (await pr_gate(session, task)).allowed
+    await session.commit()
+    # Each finding went to the developer, was answered and resolved by its own source's next round.
+    found = {f.key: f for f in (await session.execute(select(Finding).where(Finding.task_id == task.id))).scalars()}
+    assert (found["f1"].status, found["f1"].resolved_in_sha, found["f1"].response_status) == (
+        "resolved",
+        second,
+        "fixed",
+    )
+    r1 = found["review-r1"]
+    assert (r1.status, r1.resolved_in_sha, r1.response_status) == ("resolved", third, "fixed")
 
     # Every agent request reached the fake through the gateway with the real key only.
     requests = rig.fake.requests()
     roles = [r["role"] for r in requests if r["path"].split("?")[0] == "/v1/messages" and not r["has_result"]
              and "Bash" in r["tools"]]  # fmt: skip
-    assert roles == ["develop", "qa1", "fix", "qa2"]
+    assert roles == ["develop", "qa1", "fix1", "qa2", "review1", "fix2", "qa3", "review2"]
     assert all(r["x_api_key"] == KEY and r["authorization"] is None for r in requests)
     assert DUMMY_API_KEY not in json.dumps(requests)
+    reviewer = [r for r in requests if r["role"].startswith("review")]
+    assert reviewer and all(r["model"] == rig.settings.reviewer_model for r in reviewer)
     usage = await _events(session, task, USAGE_EVENT)
-    assert {u["role"] for u in usage} == {"developer", "qa"}
-    # QA changed nothing in the repository (its report lives under .git/odin).
+    assert {u["role"] for u in usage} == {"developer", "qa", "reviewer"}
+    # QA and the reviewer changed nothing in the repository (their reports live under .git/odin).
     assert await _events(session, task, "qa.repository_changed") == []
+    assert await _events(session, task, "review.repository_changed") == []
     # Cleanup: no container of this task is left.
     assert _docker("ps", "-a", "--filter", f"label={PREFIX}.task={task.id}", "--format", "{{.Names}}") == ""

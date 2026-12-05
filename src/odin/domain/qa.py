@@ -1,11 +1,13 @@
-"""The developer <-> QA loop's rules and messages (chunk 7, product decisions 24-26, ADR-0018).
+"""The developer <-> QA <-> reviewer loop's rules and messages (chunks 7/8, product decisions 24-26,
+ADR-0018, ADR-0019).
 
 Pure: no I/O. Holds
 
 - the check configuration: validation of a name -> command mapping and the resolution order
   (repository ``checks``, then ``ODIN_QA_CHECKS``, then the detected stack's test command);
-- the message-passing protocol between the agents (Pydantic models): a QA ``Finding``, the QA
-  ``QAReport`` and the developer's ``DeveloperResponses``. Both files are written by an agent inside
+- the message-passing protocol between the agents (Pydantic models): a ``Finding``, the QA
+  ``QAReport``, the reviewer's ``ReviewReport`` (same schema, ids start with ``review-``) and the
+  developer's ``DeveloperResponses``. Both files are written by an agent inside
   the sandbox, so they are untrusted: strict schemas, size caps, ids unique, every string stripped of
   control/format characters (newlines kept where they carry output) and of anything that looks like
   a secret;
@@ -19,7 +21,7 @@ import re
 import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, ClassVar, Literal
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError, model_validator
 
@@ -113,8 +115,11 @@ RequiredText = Annotated[str, AfterValidator(clean_text), AfterValidator(_requir
 RequiredLine = Annotated[str, AfterValidator(clean_line), AfterValidator(_required)]
 
 FINDING_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
-# Ids Odin gives its own findings (failing checks); the QA agent may not use them.
+# Ids Odin gives its own findings (failing checks); no agent may use them.
 ODIN_ID_PREFIX = "odin-"
+# Every reviewer finding id starts with this, and no QA finding id does (ADR-0019): the two agents'
+# ids never collide, so the developer's answers and the dispute rule stay per finding and per source.
+REVIEW_ID_PREFIX = "review-"
 SHA_PATTERN = r"^[0-9a-f]{40}([0-9a-f]{24})?$"
 
 MAX_FINDINGS = 50
@@ -161,6 +166,9 @@ class CheckResult(_Strict):
 class QAReport(_Strict):
     """The QA agent's report (decision 24), written to ``.git/odin/qa-report.json``."""
 
+    # The prefix every finding id of this report must have (None: any id but the reserved ones).
+    ID_PREFIX: ClassVar[str | None] = None
+
     commit_sha: str = Field(pattern=SHA_PATTERN, description="The commit tested (Odin gives it in the prompt)")
     checks: list[CheckResult] = Field(default_factory=list, max_length=2 * MAX_CHECKS)
     decision: Literal["approve", "changes_requested"]
@@ -175,12 +183,40 @@ class QAReport(_Strict):
             raise ValueError("finding ids must be unique")
         if any(i.startswith(ODIN_ID_PREFIX) for i in ids):
             raise ValueError(f"finding ids starting with {ODIN_ID_PREFIX!r} are Odin's own")
+        if self.ID_PREFIX is None and any(i.startswith(REVIEW_ID_PREFIX) for i in ids):
+            raise ValueError(f"finding ids starting with {REVIEW_ID_PREFIX!r} are the reviewer's")
+        if self.ID_PREFIX is not None and any(not i.startswith(self.ID_PREFIX) for i in ids):
+            raise ValueError(f"finding ids must start with {self.ID_PREFIX!r}")
         blocking = any(f.severity == "blocking" for f in self.findings)
         if self.decision == "approve" and blocking:
             raise ValueError("decision approve with a blocking finding")
         if self.decision == "changes_requested" and not blocking:
             raise ValueError("decision changes_requested needs at least one blocking finding")
         return self
+
+
+class ReviewReport(QAReport):
+    """The senior reviewer's report (chunk 8, ADR-0019), written to ``.git/odin/review-report.json``:
+    the QA schema (findings with severity, file:line evidence, requirement, reasoning, suggestion,
+    blocking or not: spec §7), every finding id starting with ``review-``."""
+
+    ID_PREFIX: ClassVar[str | None] = REVIEW_ID_PREFIX
+
+    @model_validator(mode="before")
+    @classmethod
+    def _prefixed(cls, data: Any) -> Any:
+        """A finding id without the prefix gets it (ADR-0019; a forgotten prefix is not worth a
+        BLOCKED run), before the checks: uniqueness is checked on the prefixed ids, and ``odin-`` ids
+        stay refused. Anything malformed is left for the schema to refuse."""
+        if not isinstance(data, dict) or not isinstance(data.get("findings"), list):
+            return data
+        findings = []
+        for f in data["findings"]:
+            key = f.get("id") if isinstance(f, dict) else None
+            if isinstance(key, str) and not key.startswith((REVIEW_ID_PREFIX, ODIN_ID_PREFIX)):
+                f = {**f, "id": REVIEW_ID_PREFIX + key}
+            findings.append(f)
+        return {**data, "findings": findings}
 
 
 class FindingResponse(_Strict):
@@ -217,7 +253,7 @@ def _schema_fields(*models: type[BaseModel]) -> frozenset[str]:
 
 
 # Field names Odin's schemas define: the only strings of an error path that may appear in a reason.
-_KNOWN_FIELDS = _schema_fields(Finding, CheckResult, QAReport, FindingResponse, DeveloperResponses)
+_KNOWN_FIELDS = _schema_fields(Finding, CheckResult, QAReport, ReviewReport, FindingResponse, DeveloperResponses)
 _ERROR_TYPE_RE = re.compile(r"^[a-z_]{1,40}$")
 
 
@@ -235,13 +271,14 @@ def _validation_summary(exc: ValidationError) -> str:
     return "; ".join(parts)[:500]
 
 
-def parse_report(raw: bytes, *, max_bytes: int, tested_sha: str) -> QAReport:
-    """The QA agent's report, validated; ``InvalidAgentFile`` otherwise (too large, not UTF-8 JSON,
-    schema, or a report about another commit)."""
+def parse_report(raw: bytes, *, max_bytes: int, tested_sha: str, model: type[QAReport] = QAReport) -> QAReport:
+    """An agent's report (``model``: ``QAReport`` or ``ReviewReport``), validated;
+    ``InvalidAgentFile`` otherwise (too large, not UTF-8 JSON, schema, or a report about another
+    commit)."""
     if len(raw) > max_bytes:
         raise InvalidAgentFile(f"report larger than {max_bytes} bytes")
     try:
-        report = QAReport.model_validate_json(raw)
+        report = model.model_validate_json(raw)
     except ValidationError as exc:
         raise InvalidAgentFile(f"report does not match the schema ({_validation_summary(exc)})") from None
     if report.commit_sha != tested_sha:
@@ -342,8 +379,9 @@ def check_finding(run: CheckRun) -> Finding:
 
 @dataclass(frozen=True)
 class PriorFinding:
-    """An earlier finding as the next agent sees it (``services.findings``): one of the latest QA
-    round's open findings, or (for QA only) one whose dispute by the developer stood."""
+    """An earlier finding as the next agent sees it (``services.findings``): an open one (raised by
+    the latest QA or review round), or (for QA and the reviewer) one whose dispute by the developer
+    stood."""
 
     key: str
     severity: str
@@ -360,10 +398,13 @@ class PriorFinding:
     response: str = ""
     # ``open``, or ``dispute_stood`` (QA-7 F3: QA reads the reasoning before challenging again).
     state: str = "open"
+    # Who raised it: ``qa`` or ``review`` (ADR-0019).
+    source: str = "qa"
 
     def for_prompt(self, *, with_response: bool) -> dict[str, Any]:
         out: dict[str, Any] = {
-            "id": self.key, "severity": self.severity, "category": self.category, "summary": self.summary,
+            "id": self.key, "source": self.source, "severity": self.severity, "category": self.category,
+            "summary": self.summary,
             "file": self.file, "line": self.line, "evidence": self.evidence,
             "requirement_ref": self.requirement_ref, "reasoning": self.reasoning, "suggestion": self.suggestion,
         }  # fmt: skip
@@ -454,7 +495,7 @@ NO_CHECKS_PLACEHOLDERS = frozenset({"label"})
 ENVIRONMENT_PLACEHOLDERS = frozenset({"checks", "label"})
 
 DEFAULT_ROUND_LIMIT_COMMENT = (
-    "Odin's QA agent still found blocking problems after {rounds}, this repository's limit, so Odin "
+    "Odin's QA and review agents still found blocking problems after {rounds}, this repository's limit, so Odin "
     "stopped. Open findings:\n\n{findings}\n\n{progress} No pull request was opened. A maintainer can look at "
     "the branch, raise the repository's fix-round limit if needed, then remove and re-add the {label} label "
     "to continue."

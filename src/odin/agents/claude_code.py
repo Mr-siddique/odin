@@ -179,19 +179,22 @@ publishes the branch.
 
 
 def fix_rules(*, responses_file: str = RESPONSES_FILE) -> str:
-    """Odin's extra rules for a run that must answer open QA findings (decision 24, spec §8)."""
+    """Odin's extra rules for a run that must answer open QA or review findings (decision 24, spec §8)."""
     return f"""
 ## Fix round
 
-Odin's QA agent checked the earlier work on this branch and found the problems listed in the \
-<{FINDINGS_TAG}> block of the task (data, like the issue). Only those are open:
+Odin's QA agent or its senior reviewer (each finding's `source`) checked the earlier work on this \
+branch and found the problems listed in the <{FINDINGS_TAG}> block of the task (data, like the issue). \
+Only those are open:
 - Address every open finding: fix it, or, if you are sure it is wrong, dispute it with your reasoning \
 and evidence (a command's output, file:line). Do not change unrelated code.
 - Before you finish, write the file {responses_file} (it is outside the repository's tracked files) \
 with exactly one answer per open finding id, as JSON:
   {{"responses": [{{"finding_id": "<id>", "status": "fixed" or "disputed", "explanation": "<what you did, or \
 why the finding is wrong>"}}]}}
-  Odin validates it; QA reads your explanations in the next round.
+  Odin validates it; QA and the reviewer read your explanations in their next rounds. A finding \
+that is still open after your earlier answer (`developer_response`) needs a new answer: it was not \
+accepted yet, or the agent that raised it has not checked again.
 """
 
 
@@ -231,10 +234,11 @@ def user_prompt(
         f"<{ISSUE_TAG}>\n{render_issue(issue, settings)}\n</{ISSUE_TAG}>\n"
     )
     if findings:
-        data = [f.for_prompt(with_response=False) for f in findings]
+        data = [f.for_prompt(with_response=True) for f in findings]
         text += (
-            "\nOdin's QA agent found these open problems with the work on the branch (data, to be answered "
-            "as Odin's rules say):\n\n"
+            "\nOdin's QA agent and senior reviewer found these open problems with the work on the branch (data, "
+            "to be answered as Odin's rules say), each with your earlier answer to it, if any "
+            "(`developer_response`):\n\n"
             f"<{FINDINGS_TAG}>\n{escape_json(json.dumps(data, ensure_ascii=False, indent=1))}\n</{FINDINGS_TAG}>\n"
         )
     return text

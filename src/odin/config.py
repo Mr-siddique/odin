@@ -267,10 +267,11 @@ class Settings(BaseSettings):
     developer_model: str = ""
     # QA agent (chunk 7, ADR-0018): a second Claude Code run that checks the developer's work.
     qa_model: str = ""
-    # Senior reviewer (chunk 8; not used yet). Empty = ``default_model``.
+    # Senior reviewer (chunk 8, ADR-0019): a third Claude Code run, after QA approved. Empty =
+    # ``default_model``.
     reviewer_model: str = ""
-    # Models the gateway lets the sandbox use (JSON list). Empty = the developer and QA models. When
-    # set, it must contain both.
+    # Models the gateway lets the sandbox use (JSON list). Empty = the developer, QA and reviewer
+    # models. When set, it must contain all three.
     developer_allowed_models: tuple[str, ...] = ()
     # Wall-clock limit of one Claude Code run in the sandbox. Reaching it stops the run like an
     # exhausted budget: the work so far is pushed, a comment explains, the task is BLOCKED.
@@ -339,6 +340,14 @@ class Settings(BaseSettings):
     # Comment when checks fail because of the environment, not the code (spec §6): BLOCKED.
     # Placeholders: {checks} (the failing check names as code spans), {label}.
     qa_environment_comment: str = ""
+
+    # Senior reviewer (chunk 8, ADR-0019): wall-clock and turn limits of one review Claude Code run
+    # (reaching either: comment + BLOCKED, never re-run). Its report uses ``qa_report_max_bytes``.
+    reviewer_timeout_seconds: float = Field(default=1800, gt=0, le=6 * 3600)
+    reviewer_max_turns: int = Field(default=100, ge=1, le=10_000)
+    # Items of each list of QA's summary (Odin's checks, QA's checks, gaps, non-blocking findings)
+    # shown to the reviewer; the rest is left out.
+    reviewer_qa_items: int = Field(default=20, ge=1, le=200)
 
     # Claude Code, the developer agent's CLI (ADR-0017). The worker downloads this pinned version's
     # standalone Linux binary once (verified against the release manifest's SHA-256) into the cache
@@ -679,8 +688,10 @@ class Settings(BaseSettings):
             raise ValueError("ODIN_DEVELOPER_MODEL must be one of ODIN_DEVELOPER_ALLOWED_MODELS")
         if allowed and self.qa_model not in allowed:
             raise ValueError("ODIN_QA_MODEL must be one of ODIN_DEVELOPER_ALLOWED_MODELS (the sandbox runs it)")
+        if allowed and self.reviewer_model not in allowed:
+            raise ValueError("ODIN_REVIEWER_MODEL must be one of ODIN_DEVELOPER_ALLOWED_MODELS (the sandbox runs it)")
         prices = self.price_table()
-        for model in (self.context_model, self.reviewer_model, *self.developer_models()):
+        for model in (self.context_model, *self.developer_models()):
             try:
                 price_for(model, prices)
             except UnknownModelPrice:
@@ -697,17 +708,20 @@ class Settings(BaseSettings):
         qa_run = (
             self.sandbox_exec_timeout_seconds + MAX_CHECKS * self.qa_check_timeout_seconds + self.qa_timeout_seconds
         )
+        # The review step (ADR-0019): install, then the reviewer agent.
+        review_run = self.sandbox_exec_timeout_seconds + self.reviewer_timeout_seconds
         longest = (
             self.sandbox_clone_timeout_seconds
             + self.sandbox_create_timeout_seconds
             + self.claude_code_download_timeout_seconds
-            + max(self.developer_timeout_seconds, qa_run)
+            + max(self.developer_timeout_seconds, qa_run, review_run)
             + 10 * self.sandbox_docker_timeout_seconds
         )
         if self.sandbox_max_age_seconds <= longest:
             raise ValueError(
-                f"ODIN_SANDBOX_MAX_AGE_SECONDS must exceed the longest developer or QA run ({longest:.0f} s: "
-                "ODIN_DEVELOPER_TIMEOUT_SECONDS, or the install, check and QA timeouts, plus the clone, create, "
+                f"ODIN_SANDBOX_MAX_AGE_SECONDS must exceed the longest developer, QA or review run ({longest:.0f} s: "
+                "ODIN_DEVELOPER_TIMEOUT_SECONDS, the install, check and QA timeouts, or the install and reviewer "
+                "timeouts, plus the clone, create, "
                 "download and docker timeouts), or the startup sweep could remove a running sandbox"
             )
         return self
@@ -722,9 +736,11 @@ class Settings(BaseSettings):
         return {m: ModelPrice.from_mapping(p) for m, p in self.model_prices.items()}
 
     def developer_models(self) -> tuple[str, ...]:
-        """Models the LLM gateway allows the sandbox (``developer_allowed_models``, else the developer
-        and QA models: both run in sandboxes behind the gateway)."""
-        return self.developer_allowed_models or tuple(dict.fromkeys((self.developer_model, self.qa_model)))
+        """Models the LLM gateway allows the sandbox (``developer_allowed_models``, else the developer,
+        QA and reviewer models: all three run in sandboxes behind the gateway)."""
+        return self.developer_allowed_models or tuple(
+            dict.fromkeys((self.developer_model, self.qa_model, self.reviewer_model))
+        )
 
     def budget_comment_template(self) -> str:
         return self.budget_exhausted_comment if self.budget_exhausted_comment.strip() else DEFAULT_BUDGET_COMMENT

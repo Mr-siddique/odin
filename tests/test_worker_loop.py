@@ -132,7 +132,7 @@ def test_step_registry_excludes_validating_context_without_validator(settings: S
     with capture_logs() as logs:
         steps = worker_steps(WorkerDeps(settings=settings, github=resolver))
     assert TaskState.VALIDATING_CONTEXT not in steps
-    # Without developer dependencies the sandbox steps are dropped too (ADR-0017, ADR-0018).
+    # Without developer dependencies the sandbox steps are dropped too (ADR-0017, ADR-0018, ADR-0019).
     assert steps == {}
     assert [e.get("state") for e in logs if e["event"] == "worker.step_disabled"] == [
         "VALIDATING_CONTEXT",
@@ -140,6 +140,7 @@ def test_step_registry_excludes_validating_context_without_validator(settings: S
         "IMPLEMENTING",
         "FIXING",
         "QA_IN_PROGRESS",
+        "REVIEW_IN_PROGRESS",
     ]
 
     with_validator = worker_steps(

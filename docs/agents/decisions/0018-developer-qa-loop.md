@@ -47,7 +47,7 @@ The runner preloads a `services.findings.LoopContext` (open findings, per-key hi
 - Migration `0006` adds `key`, `category`, `evidence`, `requirement_ref`, `new_evidence`, `status`, `response_status`, `response` to `findings`.
 
 ### Transitions after QA
-- Approved -> REVIEW_IN_PROGRESS (reviewer: chunk 8; no step registered for it yet).
+- Approved -> REVIEW_IN_PROGRESS (the senior reviewer, ADR-0019).
 - Changes requested and `fix_iterations >= repository.max_fix_iterations` -> `ODIN_QA_ROUND_LIMIT_COMMENT` listing the open findings (ids/locations as code spans, summaries hardened like the context validator's questions plus backticks made apostrophes and emphasis escaped, at most 10) + BLOCKED. The branch is already pushed (decision 26).
 - Changes requested otherwise -> `fix_iterations += 1`, FIXING. `fix_iterations` is never reset (decision 12).
 - Limit/time/turns/budget -> stopped comment; failure/invalid report/interrupted -> failed comment; both BLOCKED, never re-run (decision 22).
@@ -80,4 +80,4 @@ Re-adding the label runs the context check, then READY_TO_START -> IMPLEMENTING 
 - **Tier mismatch near 100K prompt tokens.** Admission prices the worst case at the tier of the request's input bound, billing uses the actual prompt; near the threshold the estimate and the bill can sit in different tiers. The admission side is never below the billed tier, so the budget still holds; the reported cost can differ from Anthropic's invoice by the tier difference of one call.
 - **Comment posted, commit lost.** As in earlier chunks (open question 5): if a QA comment is posted and the step's commit then fails, the retry from the `qa.outcome` checkpoint can post it again (no re-run of the agent).
 - **Developer weakens tests.** QA is told to look for deleted/skipped/loosened tests and check configuration (prompt only); a QA that misses it is caught only by the reviewer (chunk 8).
-- Not built: reviewer, PR creation, per-repo QA time/turn overrides, cost in the PR.
+- Not built: PR creation, per-repo QA time/turn overrides, cost in the PR. The reviewer is ADR-0019 (chunk 8); it generalises parts of this step (shared agent run, finding sources), see there.

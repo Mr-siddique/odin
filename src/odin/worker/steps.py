@@ -15,6 +15,7 @@ context (a GitHub comment), call ``services.tasks.ensure_not_superseded`` (ADR-0
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Protocol
 
 import httpx
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -29,6 +30,7 @@ from odin.github.client import GitHubGateway
 from odin.orchestrator.context import run_context_validation
 from odin.orchestrator.develop import DeveloperDeps, new_run_id, run_development
 from odin.orchestrator.qa import run_qa
+from odin.orchestrator.review import run_review
 from odin.services.checkpoints import Checkpoint
 from odin.services.findings import LoopContext
 from odin.services.github_access import client_for
@@ -68,8 +70,9 @@ class StepContext:
     # What an earlier attempt of this very step saved before it failed (``services.checkpoints``),
     # read by the runner with the spend. None: start from scratch.
     checkpoint: Checkpoint | None = None
-    # Earlier QA rounds (open findings, per-finding history, the developer's summary), read by the
-    # runner for the loop's states (``LOOP_STATES``, ADR-0018). None elsewhere.
+    # Earlier QA and review rounds (open findings, per-finding history, the developer's summary, the
+    # latest QA verdict), read by the runner for the loop's states (``LOOP_STATES``, ADR-0018/0019).
+    # None elsewhere.
     loop: LoopContext | None = None
 
     def now(self) -> datetime:
@@ -116,64 +119,67 @@ async def start_implementation_step(session: AsyncSession, task: Task, ctx: Step
     await transition(session, task, TaskState.IMPLEMENTING, "developer starting")
 
 
-# States whose steps get ``StepContext.loop`` (the developer <-> QA loop, ADR-0018).
-LOOP_STATES = frozenset({TaskState.IMPLEMENTING, TaskState.FIXING, TaskState.QA_IN_PROGRESS})
+# States whose steps get ``StepContext.loop`` (the developer <-> QA <-> reviewer loop, ADR-0018/0019).
+LOOP_STATES = frozenset(
+    {TaskState.IMPLEMENTING, TaskState.FIXING, TaskState.QA_IN_PROGRESS, TaskState.REVIEW_IN_PROGRESS}
+)
 
 
-async def implement_step(session: AsyncSession, task: Task, ctx: StepContext) -> None:
-    """IMPLEMENTING / FIXING: Claude Code in the sandbox, then Odin publishes the branch (ADR-0017);
-    with open QA findings it is a fix round (ADR-0018)."""
-    if ctx.github is None:
-        raise WorkerConfigError("the developer step needs a GitHub client")
-    if ctx.developer is None:
-        raise WorkerConfigError("the developer step needs a sandbox (no developer dependencies configured)")
-    spent = ctx.task_spend_usd
-    if spent is None:
-        raise WorkerConfigError("the developer step needs the task's spend from the runner")
-    await run_development(
-        session,
-        task,
-        ctx.github,
-        ctx.developer,
-        ctx.settings,
-        spent_usd=spent,
-        run_id=new_run_id(ctx.claim.version),
-        checkpoint=ctx.checkpoint,
-        loop=ctx.loop,
-    )
+class LoopRunner(Protocol):
+    """``run_development`` / ``run_qa`` / ``run_review``."""
+
+    def __call__(
+        self, session: AsyncSession, task: Task, github: GitHubGateway, deps: DeveloperDeps, settings: Settings, *,
+        spent_usd: float, run_id: str, checkpoint: Checkpoint | None = None, loop: LoopContext | None = None,
+    ) -> Awaitable[None]: ...  # fmt: skip
 
 
-async def qa_step(session: AsyncSession, task: Task, ctx: StepContext) -> None:
-    """QA_IN_PROGRESS: Odin's checks and the QA agent on the pushed commit (ADR-0018)."""
-    if ctx.github is None:
-        raise WorkerConfigError("the QA step needs a GitHub client")
-    if ctx.developer is None:
-        raise WorkerConfigError("the QA step needs a sandbox (no developer dependencies configured)")
-    if ctx.task_spend_usd is None:
-        raise WorkerConfigError("the QA step needs the task's spend from the runner")
-    await run_qa(
-        session,
-        task,
-        ctx.github,
-        ctx.developer,
-        ctx.settings,
-        spent_usd=ctx.task_spend_usd,
-        run_id=new_run_id(ctx.claim.version, prefix="q"),
-        checkpoint=ctx.checkpoint,
-        loop=ctx.loop,
-    )
+def _loop_step(label: str, runner: LoopRunner, run_id_prefix: str) -> StepFn:
+    """A loop step: Claude Code in the sandbox, with the GitHub client, the sandbox dependencies and
+    the task's spend from the runner (``WorkerConfigError`` without them)."""
+
+    async def step(session: AsyncSession, task: Task, ctx: StepContext) -> None:
+        if ctx.github is None:
+            raise WorkerConfigError(f"the {label} step needs a GitHub client")
+        if ctx.developer is None:
+            raise WorkerConfigError(f"the {label} step needs a sandbox (no developer dependencies configured)")
+        if ctx.task_spend_usd is None:
+            raise WorkerConfigError(f"the {label} step needs the task's spend from the runner")
+        await runner(
+            session, task, ctx.github, ctx.developer, ctx.settings, spent_usd=ctx.task_spend_usd,
+            run_id=new_run_id(ctx.claim.version, prefix=run_id_prefix), checkpoint=ctx.checkpoint, loop=ctx.loop,
+        )  # fmt: skip
+
+    return step
+
+
+# IMPLEMENTING / FIXING: Claude Code in the sandbox, then Odin publishes the branch (ADR-0017); with
+# open findings it is a fix round (ADR-0018).
+implement_step = _loop_step("developer", run_development, "d")
+# QA_IN_PROGRESS: Odin's checks and the QA agent on the pushed commit (ADR-0018).
+qa_step = _loop_step("QA", run_qa, "q")
+# REVIEW_IN_PROGRESS: the senior reviewer on QA's approved commit (ADR-0019).
+review_step = _loop_step("review", run_review, "r")
 
 
 # States that need the sandbox and Claude Code (``WorkerDeps.developer``).
-SANDBOX_STATES = (TaskState.READY_TO_START, TaskState.IMPLEMENTING, TaskState.FIXING, TaskState.QA_IN_PROGRESS)
+SANDBOX_STATES = (
+    TaskState.READY_TO_START,
+    TaskState.IMPLEMENTING,
+    TaskState.FIXING,
+    TaskState.QA_IN_PROGRESS,
+    TaskState.REVIEW_IN_PROGRESS,
+)
 
 
 def default_steps() -> dict[TaskState, Step]:
-    """Context validation (chunk 5), the developer (chunk 6b) and the developer <-> QA loop (chunk 7)."""
+    """Context validation (chunk 5), the developer (chunk 6b), the developer <-> QA loop (chunk 7)
+    and the senior reviewer (chunk 8). APPROVED has no step until the PR (chunk 9)."""
     return {
         TaskState.VALIDATING_CONTEXT: Step(validate_context_step, needs_github=True),
         TaskState.READY_TO_START: Step(start_implementation_step, needs_github=False),
         TaskState.IMPLEMENTING: Step(implement_step, needs_github=True),
         TaskState.QA_IN_PROGRESS: Step(qa_step, needs_github=True),
         TaskState.FIXING: Step(implement_step, needs_github=True),
+        TaskState.REVIEW_IN_PROGRESS: Step(review_step, needs_github=True),
     }

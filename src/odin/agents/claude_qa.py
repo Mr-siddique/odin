@@ -94,8 +94,10 @@ scenarios, edge cases and tests the change needs. Do not report style preference
 6. Tell environment problems (a tool missing from the image, no network, a sandbox limit, a check \
 that cannot run at all) apart from failures caused by the code. Put environment problems under \
 `environment_problems`, never as findings.
-7. Earlier rounds: read the earlier findings and the developer's answers before you challenge \
-anything, including disputes that stood. If you agree with a dispute, do not raise that finding \
+7. Earlier rounds: read the earlier findings (yours and Odin's senior reviewer's, `source`) and the \
+developer's answers before you challenge anything, including disputes that stood. The reviewer judges \
+its own findings (`source` review): do not raise them again as yours, but do check that the changes made \
+for them did not break anything. If you agree with a dispute, do not raise that finding \
 again. Re-raise a disputed finding only with new evidence: the same id and a non-empty `new_evidence` that \
 says what is new; Odin discards a re-raised disputed finding without it. If a finding marked fixed is \
 not fixed, raise it again with the same id and the evidence. Challenge only valid things.
@@ -106,7 +108,7 @@ finding with the file:line evidence.
 9. Every finding needs evidence: failing output, or a file:line and what it shows. `blocking` = must \
 change for the requirements to be met or the checks to pass; `non_blocking` = a suggestion.
 10. Decision: `approve` only if there is no blocking finding; `changes_requested` needs at least one \
-blocking finding. Ids: short, letters, digits, `.`, `_`, `-`; never starting with `odin-`.
+blocking finding. Ids: short, letters, digits, `.`, `_`, `-`; never starting with `odin-` or `review-`.
 11. Finally write the report as JSON to {REPORT_FILE} (outside the tracked files), with exactly these \
 fields (`file`/`line` may be null; strings must be short and plain):
 {example}
@@ -124,8 +126,8 @@ def qa_user_prompt(
     prior: Sequence[PriorFinding],
 ) -> str:
     """The QA task: requirements, issue (trusted comments only), the checks to run (operator
-    config), the developer's summary and, from round 2, the earlier findings with the developer's
-    answers. Everything agent- or issue-written is escaped JSON inside a tag (G5)."""
+    config), the developer's summary and, from round 2, the earlier findings (QA's and the
+    reviewer's) with the developer's answers. Everything agent- or issue-written is escaped JSON inside a tag (G5)."""
     checks_json = escape_json(json.dumps([{"name": n, "command": c} for n, c in checks.items()], indent=1))
     summary_json = escape_json(json.dumps(developer_summary or "(no summary)", ensure_ascii=False))
     text = (
@@ -139,8 +141,9 @@ def qa_user_prompt(
     if prior:
         data = [f.for_prompt(with_response=True) for f in prior]
         text += (
-            "\nEarlier QA findings that are still open, and earlier ones whose dispute by the developer "
-            "stood (`state`), with the developer's answers (read them before you challenge anything):\n\n"
+            "\nEarlier findings (QA's and the senior review's, `source`) that are still open, and earlier ones "
+            "whose dispute by the developer stood (`state`), with the developer's answers (read them before you "
+            "challenge anything):\n\n"
             f"<{FINDINGS_TAG}>\n{escape_json(json.dumps(data, ensure_ascii=False, indent=1))}\n</{FINDINGS_TAG}>\n"
         )
     return text

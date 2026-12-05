@@ -77,6 +77,7 @@ def settings() -> Settings:
         context_model="claude-opus-5-5",
         developer_model="claude-sonnet-5-5",
         qa_model="claude-sonnet-5-5",
+        reviewer_model="claude-sonnet-5-5",
     )
 
 

@@ -31,6 +31,7 @@ from odin.agents.claude_code import (
     user_prompt,
 )
 from odin.agents.claude_qa import GIT_STATE_COMMAND, REPORT_FILE, qa_system_prompt, qa_user_prompt
+from odin.agents.claude_review import REVIEW_REPORT_FILE
 from odin.agents.usage import AgentUsage, usage_sink
 from odin.config import DEFAULT_MODEL_PRICES, Settings
 from odin.db.models import Approval, Finding, TaskEvent
@@ -55,8 +56,9 @@ from odin.domain.qa import (
 )
 from odin.domain.states import TaskState
 from odin.github.client import IssueSnapshot
+from odin.orchestrator.agent_run import findings_list
 from odin.orchestrator.develop import DeveloperDeps, run_development
-from odin.orchestrator.qa import QA_OUTCOME_CHECKPOINT, QA_STARTED_CHECKPOINT, _findings_list, run_qa
+from odin.orchestrator.qa import QA_OUTCOME_CHECKPOINT, QA_STARTED_CHECKPOINT, run_qa
 from odin.sandbox.detect import Stack, StackProfile
 from odin.sandbox.errors import SandboxInfraError
 from odin.sandbox.protocols import ExecResult, WorkspaceSpec
@@ -90,6 +92,8 @@ class LoopScript(dev.Script):
     # Written by the "Claude Code" run.
     report: bytes | None = None
     responses: bytes | None = None
+    # The senior reviewer's report (chunk 8, ``tests/test_review.py``).
+    review: bytes | None = None
     # The QA run edits a tracked file (Odin records it; the QA sandbox is never exported).
     qa_changes: bool = False
     # Exit codes and output of commands Odin runs (checks), by command.
@@ -139,6 +143,8 @@ class LoopWorkspace(dev.FakeWorkspace):
                 self.files[REPORT_FILE] = self.loop.report
             if self.loop.responses is not None:
                 self.files[RESPONSES_FILE] = self.loop.responses
+            if self.loop.review is not None:
+                self.files[REVIEW_REPORT_FILE] = self.loop.review
         return await super().exec(command, timeout=timeout)
 
 
@@ -956,7 +962,7 @@ def test_round_limit_list_neutralises_agent_text() -> None:
                       file="a`b.py")  # fmt: skip
     rep = parse_report(raw(report(decision="changes_requested", findings=[hostile])), max_bytes=10**5,
                        tested_sha=HEAD)  # fmt: skip
-    text = _findings_list(judge(rep, [], {}))
+    text = findings_list(judge(rep, [], {}).blocking)
     assert "@\u200docto" in text and "#\u200d12" in text and "<img" not in text and "\\[x\\]" in text
     assert "**bold**" not in text and "\\*\\*bold" in text and "`` a`b.py:12 ``" in text
 
