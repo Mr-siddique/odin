@@ -82,6 +82,18 @@ Pushing to a fork instead is future scope ([ADR-0017](agents/decisions/0017-deve
 
 ## Running workers
 
-- **Claude Code runs only when an insider triggers it** (the label or `/odin`). Odin never re-runs it by itself: a failed or interrupted run, and an issue edit, end in a comment and `BLOCKED`; triggering again resumes from the branch `odin/issue-<n>`.
+- **Claude Code runs only when an insider triggers it** (the label or `/odin`). Odin never re-runs it by itself: a failed or interrupted run, and an issue edit, end in `BLOCKED` (usually with a comment); triggering again resumes from the branch `odin/issue-<n>`.
 - **Pushes are retried in place.** A finished run's branch is pushed right away by the worker that ran it, retried there for network or GitHub trouble (`ODIN_DEVELOPER_PUSH_ATTEMPTS`, `ODIN_DEVELOPER_PUSH_RETRY_SECONDS`); no shared volume is needed between workers. If the push still fails, the task is blocked with a comment.
-- **Drain workers between runs.** Stopping a worker mid-run ends that run for good (the task is blocked with an "interrupted" comment). A push in progress is finished before the worker stops.
+- **Drain workers before stopping them.** A stop (Ctrl-C/SIGTERM) gives running steps `ODIN_WORKER_SHUTDOWN_GRACE_SECONDS` (default 30) to finish, then ends them for good: the task is blocked with an "interrupted" comment. Either stop workers when `GET /api/tasks` shows no task in `READY_TO_START`, `IMPLEMENTING`, `FIXING`, `QA_IN_PROGRESS`, `REVIEW_IN_PROGRESS` or `APPROVED`, or run them with a grace longer than a run (for example `ODIN_WORKER_SHUTDOWN_GRACE_SECONDS=3900`), so that a stop waits. A second Ctrl-C stops at once.
+
+## Updating Odin
+
+From the checkout's root:
+
+```bash
+git pull
+uv sync
+uv run alembic upgrade head   # before restarting: code newer than the schema fails webhooks with 500
+```
+
+Then restart the API (`uv run odin`) and the workers (`uv run odin-worker`). Drain the workers first ([above](#running-workers)).
