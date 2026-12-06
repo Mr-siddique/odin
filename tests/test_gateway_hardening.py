@@ -629,7 +629,8 @@ async def test_repository_patch_updates_overrides(client: AsyncClient) -> None:
         {"trigger_label": "x" * 51},
         {"trigger_label": "a\nb"},
         {"full_name": "other/repo"},
-        {"enabled": False},
+        {"enabled": None},  # ``enabled`` is patchable since decision 32 (ADR-0022), but never null
+        {"enabled": "maybe"},
     ],
 )
 async def test_repository_patch_validates_like_create(client: AsyncClient, bad: dict[str, Any]) -> None:

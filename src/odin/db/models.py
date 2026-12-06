@@ -36,18 +36,30 @@ def _state_enum() -> SAEnum:
 
 
 class Repository(Base):
-    """A GitHub repository Odin is allowed to act on. Unconfigured repos are ignored."""
+    """A GitHub repository Odin is allowed to act on. Rows come from ``POST /api/repositories`` or from
+    the first trigger (label or insider ``/odin``) of a repository the App is installed on (decision 32,
+    ADR-0022).
+    A repository with no row (auto-registration off or not applicable) or ``enabled=False`` is ignored."""
 
     __tablename__ = "repositories"
+    __table_args__ = (
+        # One row per GitHub repository, whatever its current name (ADR-0022 "Renames"). NULLs (rows
+        # registered through the API and not yet seen in a webhook) don't collide.
+        Index("uq_repositories_github_repo_id", "github_repo_id", unique=True),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     full_name: Mapped[str] = mapped_column(String(255), unique=True)  # "owner/name"
+    # GitHub's numeric repository id (``repository.id`` in webhooks): stable across renames and
+    # transfers, unlike ``full_name``. Set by auto-registration, backfilled from any signed delivery.
+    github_repo_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     trigger_label: Mapped[str] = mapped_column(String(100), default="agent")
     default_branch: Mapped[str] = mapped_column(String(255), default="main")
-    # Set from ``ODIN_DEFAULT_MAX_FIX_ITERATIONS`` by the only code that creates repositories
-    # (``POST /api/repositories``), so this ORM default never decides a real repository's limit; it
-    # only fills rows built directly (tests). Python-side only: no server default, no migration.
+    # Set from ``ODIN_DEFAULT_MAX_FIX_ITERATIONS`` by the code that creates repositories (``POST
+    # /api/repositories`` and webhook auto-registration), so this ORM default never decides a real
+    # repository's limit; it only fills rows built directly (tests). Python-side only: no server
+    # default, no migration. The same holds for ``trigger_label`` (ODIN_DEFAULT_TRIGGER_LABEL).
     max_fix_iterations: Mapped[int] = mapped_column(Integer, default=3)
     # Operator override of the repository's checks, e.g. {"lint": "ruff check .", "test": "pytest"}.
     # Empty = the default branch's ``.odin/checks.toml`` ``[checks]`` (decision 31).

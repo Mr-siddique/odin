@@ -59,6 +59,7 @@ from odin.domain.repo_env import (
     REPO_ENV_PLACEHOLDERS,
     EnvPaths,
 )
+from odin.domain.repos import check_trigger_label, normalize_owners
 
 # A docker image reference: no whitespace, never starting with '-' (so it is never read as a flag).
 IMAGE_PATTERN = r"^[a-z0-9][A-Za-z0-9._:/@-]{0,254}$"
@@ -204,7 +205,18 @@ class Settings(BaseSettings):
     # Exponential 1d -> 2d -> 4d, then Odin waits silently with no timeout (ADR-0008).
     clarification_reminder_delays_hours: tuple[int, ...] = (24, 48, 96)
 
-    # Per-repository defaults (overridable on each Repository row).
+    # Decision 32 (ADR-0022): the GitHub App's installation is the allowlist. A signed
+    # ``issues.labeled`` webhook with ODIN_DEFAULT_TRIGGER_LABEL from a repository Odin has no row for
+    # registers it with the defaults below, then handles the label as usual. False = only repositories
+    # registered through ``POST /api/repositories`` are acted on.
+    auto_register_repos: bool = True
+    # Optional defence in depth: JSON list of GitHub owner logins (users or organisations) whose
+    # repositories may auto-register, compared ignoring case, e.g. ["acme", "acme-labs"]. Empty = any
+    # owner the App is installed for. Rows that already exist are not affected.
+    auto_register_owners: frozenset[str] = frozenset()
+
+    # Per-repository defaults (overridable on each Repository row). The trigger label is also the
+    # label of auto-registered repositories and the API's default for a new repository.
     default_trigger_label: str = "agent"
     default_max_fix_iterations: int = 3
 
@@ -577,6 +589,16 @@ class Settings(BaseSettings):
     # Comment when the build fails. Empty = built-in text. Placeholders: {reason} (Odin's phrase),
     # {dockerfile}, {label} (code spans).
     sandbox_build_failed_comment: str = ""
+
+    @field_validator("auto_register_owners", mode="before")
+    @classmethod
+    def _auto_register_owners(cls, value: object) -> frozenset[str]:
+        return normalize_owners(value)
+
+    @field_validator("default_trigger_label")
+    @classmethod
+    def _default_trigger_label(cls, value: str) -> str:
+        return check_trigger_label(value)
 
     @field_validator("agent_docs_files")
     @classmethod

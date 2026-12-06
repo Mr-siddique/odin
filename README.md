@@ -18,17 +18,40 @@ uv run alembic upgrade head
 uv run odin                     # http://127.0.0.1:8000/docs (ODIN_API_HOST / ODIN_API_PORT)
 ```
 
-Register a repository:
-
-```bash
-curl -X POST localhost:8000/api/repositories \
-  -H "Authorization: Bearer $ODIN_API_TOKEN" -H "Content-Type: application/json" \
-  -d '{"full_name": "owner/repo", "trigger_label": "agent"}'
-```
-
-Then point a GitHub webhook at `POST /webhooks/github`. Use content type `application/json`, the same secret as `ODIN_GITHUB_WEBHOOK_SECRET`, and subscribe to the **Issues** and **Issue comments** events.
+Then point the GitHub App's webhook at `POST /webhooks/github`. Use content type `application/json`, the same secret as `ODIN_GITHUB_WEBHOOK_SECRET`, and subscribe to the **Issues** and **Issue comments** events.
 
 The GitHub App needs these repository permissions: **Issues: write** (comments), **Contents: write** (pushing `odin/issue-<n>`), **Pull requests: write** (opening the PR) and **Metadata: read**. Odin opens the PR ready for review once QA and the reviewer approve the same commit and its own final run of the checks passes. It never merges.
+
+### Enabling a repository
+
+Install the GitHub App on the repository and add the trigger label (`agent`, `ODIN_DEFAULT_TRIGGER_LABEL`) to an issue, or have a repository insider comment `/odin`. That is all: the first trigger registers the repository with the defaults and starts the task in the same webhook delivery (decision 32, [ADR-0022](docs/agents/decisions/0022-auto-register-repositories.md)). If the repository isn't prepared yet (next section), Odin comments on the issue with what to add and blocks the task.
+
+- Only the App's own webhook registers repositories: its deliveries name the installation, a repository-level webhook's don't.
+- Only the default label registers; a repository you pre-register with another label uses that label.
+- A renamed or transferred repository keeps its row, settings and tasks: Odin matches GitHub's repository id and updates the stored name. Names are compared ignoring case.
+- `ODIN_AUTO_REGISTER_OWNERS` (optional, a JSON list such as `["acme"]`) limits auto-registration to repositories of those owners.
+
+> [!WARNING]
+> **Every repository the App is installed on can start Odin** and spend its budget.
+> - **Keep the App private.** In the App's settings, "Where can this GitHub App be installed?" must be **Only on this account**. A public App can be installed by any GitHub user, who could then start Odin on your budget.
+> - When you install the App, choose **Only select repositories** and pick the ones you want.
+> - **Don't auto-apply the trigger label** with a GitHub Action, bot or automation. Odin ignores a label that an issue template applies for an outsider, but a label applied by an automation looks like an insider's and starts a run for any issue, including ones outsiders wrote.
+> - To require explicit registration instead, set `ODIN_AUTO_REGISTER_REPOS=false`: Odin then acts only on repositories added through the API below.
+
+**Upgrading from an earlier version:** auto-registration is on by default. If your App is installed on **All repositories**, narrow the installation to the repositories you want, or set `ODIN_AUTO_REGISTER_REPOS=false`, before you upgrade. Migration `0008` adds `repositories.github_repo_id`; existing rows get it from their next webhook. A repository renamed before that is not recognised: its next trigger registers it again as a new row under the new name (the old row and its tasks stay behind). If that matters, switch the new row off with `PATCH /api/repositories/{id}` and `{"enabled": false}`.
+
+The repository API is optional. Use it to pre-register a repository, to change its settings (trigger label, budget, checks, fix rounds), or to switch it off with `"enabled": false`. A repository that is switched off stays off; a new label never re-enables it.
+
+```bash
+# Optional: pre-register with overrides (fields left out take the ODIN_* defaults)
+curl -X POST localhost:8000/api/repositories \
+  -H "Authorization: Bearer $ODIN_API_TOKEN" -H "Content-Type: application/json" \
+  -d '{"full_name": "owner/repo", "budget_usd": 3}'
+# Optional: switch a repository off (its id is in GET /api/repositories)
+curl -X PATCH localhost:8000/api/repositories/1 \
+  -H "Authorization: Bearer $ODIN_API_TOKEN" -H "Content-Type: application/json" \
+  -d '{"enabled": false}'
+```
 
 ### Prepare the target repository
 

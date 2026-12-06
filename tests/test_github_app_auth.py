@@ -859,7 +859,9 @@ async def test_installation_id_recorded_even_when_label_is_not_the_trigger(
 async def test_installation_on_unconfigured_repo_creates_nothing(
     client: AsyncClient, session: AsyncSession, repo: Repository
 ) -> None:
-    payload = with_installation(issue_payload("labeled"), 666)
+    # Not the trigger label: only a first trigger-label delivery registers a repository (decision 32,
+    # covered in tests/test_auto_register.py).
+    payload = with_installation(issue_payload("labeled", label="bug"), 666)
     payload["repository"]["full_name"] = "evil/repo"
     await send_webhook(client, "issues", payload, "d1")
     repos = (await session.execute(select(Repository))).scalars().all()
@@ -936,7 +938,9 @@ async def test_unhandled_event_still_records_installation(
 
 
 async def test_unconfigured_repo_logged_once_per_delivery(client: AsyncClient, repo: Repository) -> None:
-    payload = with_installation(issue_payload("labeled"), 666)
+    # Not the trigger label: only a first trigger-label delivery registers a repository (decision 32,
+    # covered in tests/test_auto_register.py).
+    payload = with_installation(issue_payload("labeled", label="bug"), 666)
     payload["repository"]["full_name"] = "evil/repo"
     with capture_logs() as logs:
         await send_webhook(client, "issues", payload, "unconf1")

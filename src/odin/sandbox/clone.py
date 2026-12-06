@@ -27,13 +27,13 @@ from urllib.parse import urlsplit
 
 from pydantic import SecretStr
 
+from odin.domain.repos import is_plain_full_name, is_valid_branch_name
 from odin.sandbox.errors import CloneError, SandboxInfraError, SandboxSecurityError
 from odin.sandbox.process import ProcessRunner, ProcResult
 
 # Branch names Odin creates (G4: deterministic, so a rerun resumes instead of duplicating).
 BRANCH_PREFIX = "odin/issue-"
 # A conservative subset of valid git branch names for the operator-configured default branch.
-_BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$")
 # Applied to every host git command (before the subcommand).
 _SAFE_GIT_CONFIG: tuple[str, ...] = (
     "-c",
@@ -84,7 +84,7 @@ class CloneSource:
 
 def github_clone_source(git_base_url: str, full_name: str, token: SecretStr | None) -> CloneSource:
     """``https://github.com/<owner>/<repo>.git`` for a validated ``owner/repo``."""
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}", full_name) or ".." in full_name:
+    if not is_plain_full_name(full_name):
         raise ValueError("invalid repository full_name")
     return CloneSource(url=f"{git_base_url.rstrip('/')}/{full_name}.git", token=token)
 
@@ -180,7 +180,7 @@ async def clone_repository(
 ) -> CloneResult:
     """Clone ``source`` into ``dest`` (which must not exist) and check out ``odin/issue-<n>``:
     the remote branch if it exists (resume, ADR-0006), else a new one from ``default_branch``."""
-    if not _BRANCH_RE.fullmatch(default_branch) or ".." in default_branch:
+    if not is_valid_branch_name(default_branch):
         raise CloneError("invalid default branch name", transient=False)
     branch = branch_for_issue(issue_number)
     token = source.token

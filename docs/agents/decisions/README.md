@@ -25,6 +25,7 @@ These files explain *why* Odin is built the way it is. Read the relevant record 
 | [0019](0019-senior-reviewer.md) | Senior reviewer and the full developer -> QA -> reviewer loop | Accepted |
 | [0020](0020-pr-creation-and-look-before-posting.md) | PR step (final checks, gate on the live head, idempotent PR) and look-before-posting for every comment | Accepted |
 | [0021](0021-repo-declared-sandbox.md) | The repository declares its sandbox: `.odin/Dockerfile` (built from the default branch, cached by content hash) and `.odin/checks.toml`; no stack detection | Accepted |
+| [0022](0022-auto-register-repositories.md) | Repositories register themselves on their first trigger (label or insider `/odin`); the App installation is the allowlist; rows follow renames by GitHub repository id | Accepted |
 
 ## Template
 
