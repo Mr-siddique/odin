@@ -52,15 +52,67 @@ _REPORT_EXAMPLE = {
     "findings": [{
         "id": "<short stable id, e.g. missing-empty-cart-test>", "severity": "blocking | non_blocking",
         "category": "<test_failure | missing_scenario | requirement | bug | other>",
-        "summary": "<one line>", "file": "<path or null>", "line": "<number or null>",
+        "summary": "<one line>", "file": "<path or null>", "line": "<a number, or null>",
         "evidence": "<failing output, or file:line and what it shows>",
         "requirement_ref": "<the requirement or acceptance criterion concerned>",
         "reasoning": "<why this is a problem>", "suggestion": "<how to fix it>",
-        "new_evidence": "<only when re-raising a finding the developer disputed>",
+        "new_evidence": "<only when re-raising a finding the developer disputed, else \"\">",
     }],
     "gaps": ["<untested or unclear areas worth knowing, not blocking>"],
     "environment_problems": ["<problems with the sandbox or tools, not with the code>"],
 }  # fmt: skip
+
+
+# The report's shape as the prompts show it (also given to a report repair call, ADR-0023).
+REPORT_EXAMPLE = _REPORT_EXAMPLE
+REPORT_ERRORS_TAG = "report_errors"
+# Said in every report template (decision 33): what an unused optional field looks like.
+OPTIONAL_FIELDS_RULE = (
+    "Optional fields you do not use (`requirement_ref`, `suggestion`, `new_evidence`, a check's `command` "
+    'or `output_tail`) are left out or set to "" (an empty string), never null; only `file` and `line` '
+    "may be null, and `line` is a number. Write plain JSON only (no Markdown code fence around it)."
+)
+
+
+def report_repair_prompt(
+    *, report_file: str, errors: Sequence[str], example: Mapping[str, Any], resumed: bool, task_prompt: str
+) -> str:
+    """A report repair call (decision 33, ADR-0023): the agent finished, but the report Odin read
+    was missing or invalid. ``errors`` are Odin's own validation messages (schema field names, list
+    indexes, error types: no agent text), escaped JSON in a tag like everything else. A resumed
+    session already knows its work; a fresh call also gets the original task (``task_prompt``,
+    already escaped) for reference. Odin's floor rule (``domain.qa.floor_violation``) refuses any
+    repaired report more permissive than the original."""
+    errors_json = escape_json(json.dumps(list(errors), ensure_ascii=False, indent=1))
+    example_json = json.dumps(example, indent=1)
+    if resumed:
+        intro = "Your run has ended, but Odin could not use your report."
+    else:
+        intro = (
+            "An earlier run of yours on this task (below, for reference) ended, but Odin could not use its "
+            "report. That run's report file, if it exists, is still in place: read it and correct it."
+        )
+    text = f"""\
+# Odin report repair
+
+{intro} Odin's validation errors:
+
+<{REPORT_ERRORS_TAG}>
+{errors_json}
+</{REPORT_ERRORS_TAG}>
+
+Rewrite ONLY the file {report_file} so that it is valid JSON with exactly the fields Odin's rules \
+describe, as in this example:
+{example_json}
+{OPTIONAL_FIELDS_RULE} Required fields need real content (not null or empty). An inconsistency always \
+resolves to changes_requested. Never remove a blocking finding or make it non-blocking. Only fill in or \
+correct fields. Odin refuses a repaired report that is more permissive than the original one.
+Do not change anything else: no edits to the repository's files, no commits, no other files outside \
+/tmp. Then reply with one short line saying the report is written.
+"""
+    if not resumed:
+        text += f"\nThe original task (for reference):\n\n{task_prompt}"
+    return text
 
 
 def qa_system_prompt(
@@ -110,8 +162,9 @@ change for the requirements to be met or the checks to pass; `non_blocking` = a 
 10. Decision: `approve` only if there is no blocking finding; `changes_requested` needs at least one \
 blocking finding. Ids: short, letters, digits, `.`, `_`, `-`; never starting with `odin-` or `review-`.
 11. Finally write the report as JSON to {REPORT_FILE} (outside the tracked files), with exactly these \
-fields (`file`/`line` may be null; strings must be short and plain):
+fields (strings must be short and plain):
 {example}
+{OPTIONAL_FIELDS_RULE}
 Then reply with one short line saying the report is written.
 """
 

@@ -48,7 +48,7 @@ from typing import Any
 import structlog
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from odin.agents.claude_qa import REPORT_FILE, qa_system_prompt, qa_user_prompt
+from odin.agents.claude_qa import REPORT_EXAMPLE, REPORT_FILE, qa_system_prompt, qa_user_prompt
 from odin.config import Settings
 from odin.db.models import Task
 from odin.domain.developer import RunEnd
@@ -95,7 +95,7 @@ QA_OUTCOME_CHECKPOINT = "qa.outcome"
 QA_ROLE = AgentRole(
     name=ROLE, prefix="qa", title="QA", agent="QA ", state=TaskState.QA_IN_PROGRESS,
     started_checkpoint=QA_STARTED_CHECKPOINT, outcome_checkpoint=QA_OUTCOME_CHECKPOINT, report_file=REPORT_FILE,
-    report_model=QAReport,
+    report_model=QAReport, report_example=REPORT_EXAMPLE,
     limits=lambda s: AgentLimits(model=s.qa_model, max_turns=s.qa_max_turns, timeout_seconds=s.qa_timeout_seconds),
 )  # fmt: skip
 

@@ -21,7 +21,7 @@ from odin.agents.claude_code import (
     requirements_json,
 )
 from odin.agents.claude_context import render_issue
-from odin.agents.claude_qa import CHECKS_TAG
+from odin.agents.claude_qa import CHECKS_TAG, OPTIONAL_FIELDS_RULE
 from odin.config import Settings
 from odin.domain.qa import REVIEW_ID_PREFIX, PriorFinding
 from odin.github.client import IssueSnapshot
@@ -40,15 +40,19 @@ _REPORT_EXAMPLE = {
         "id": f"{REVIEW_ID_PREFIX}<short stable id, e.g. {REVIEW_ID_PREFIX}unchecked-input>",
         "severity": "blocking | non_blocking",
         "category": "<correctness | requirement | security | design | maintainability | missing_test | other>",
-        "summary": "<one line>", "file": "<path or null>", "line": "<number or null>",
+        "summary": "<one line>", "file": "<path or null>", "line": "<a number, or null>",
         "evidence": "<file:line and what it shows, or a command's failing output>",
         "requirement_ref": "<the requirement or acceptance criterion concerned>",
         "reasoning": "<why this matters>", "suggestion": "<the correction you suggest>",
-        "new_evidence": "<only when re-raising a finding the developer disputed>",
+        "new_evidence": "<only when re-raising a finding the developer disputed, else \"\">",
     }],
     "gaps": ["<risks or unclear areas worth knowing, not blocking>"],
     "environment_problems": ["<problems with the sandbox or tools, not with the code>"],
 }  # fmt: skip
+
+
+# The report's shape as the prompt shows it (also given to a report repair call, ADR-0023).
+REVIEW_REPORT_EXAMPLE = _REPORT_EXAMPLE
 
 
 def review_system_prompt(
@@ -112,9 +116,9 @@ problem, a missing test the change needs); `non_blocking` = a suggestion.
 blocking finding. Ids: short, letters, digits, `.`, `_`, `-`, and every id starts with \
 `{REVIEW_ID_PREFIX}`.
 9. Finally write the report as JSON to {REVIEW_REPORT_FILE} (outside the tracked files), with exactly \
-these fields (`file`/`line` may be null; `checks` lists only commands you ran; strings must be short \
-and plain):
+these fields (`checks` lists only commands you ran; strings must be short and plain):
 {example}
+{OPTIONAL_FIELDS_RULE}
 Then reply with one short line saying the report is written.
 """
 

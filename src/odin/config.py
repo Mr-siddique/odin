@@ -369,6 +369,15 @@ class Settings(BaseSettings):
     # Placeholders: {checks} (the failing check names as code spans), {label}.
     qa_environment_comment: str = ""
 
+    # Robust agent reports (decision 33, ADR-0023). When a QA or review agent finished normally but its
+    # report is missing or invalid, Odin asks the same agent, in the same sandbox and before teardown,
+    # to rewrite only the report file (``--resume`` of its session when possible), giving it Odin's
+    # validation errors: at most this many follow-up calls (0 = off: the report_invalid failure at
+    # once). Each call has its own turn and wall-clock limit; the run's gateway and budget apply.
+    report_repair_attempts: int = Field(default=2, ge=0, le=5)
+    report_repair_max_turns: int = Field(default=15, ge=1, le=1000)
+    report_repair_timeout_seconds: float = Field(default=600, gt=0, le=3600)
+
     # Senior reviewer (chunk 8, ADR-0019): wall-clock and turn limits of one review Claude Code run
     # (reaching either: comment + BLOCKED, never re-run). Its report uses ``qa_report_max_bytes``.
     reviewer_timeout_seconds: float = Field(default=1800, gt=0, le=6 * 3600)
@@ -843,11 +852,19 @@ class Settings(BaseSettings):
         developer run: its age bound is the longest a run may take (clone, create, Claude Code
         download, the run itself, and a margin of ten docker calls for the rest)."""
         # The QA step (ADR-0018): install, at most MAX_CHECKS checks, then the QA agent.
+        # Both read-only agents may get report repair calls after their run (ADR-0023); a resumed call
+        # that fails to start is retried once as a fresh call within the same attempt.
+        repairs = (
+            2
+            * self.report_repair_attempts
+            * (self.report_repair_timeout_seconds + 4 * self.sandbox_docker_timeout_seconds)
+        )
         qa_run = (
             self.sandbox_exec_timeout_seconds + MAX_CHECKS * self.qa_check_timeout_seconds + self.qa_timeout_seconds
-        )
+            + repairs
+        )  # fmt: skip
         # The review step (ADR-0019): install, then the reviewer agent.
-        review_run = self.sandbox_exec_timeout_seconds + self.reviewer_timeout_seconds
+        review_run = self.sandbox_exec_timeout_seconds + self.reviewer_timeout_seconds + repairs
         longest = (
             self.sandbox_clone_timeout_seconds
             + self.sandbox_build_timeout_seconds
@@ -860,7 +877,8 @@ class Settings(BaseSettings):
             raise ValueError(
                 f"ODIN_SANDBOX_MAX_AGE_SECONDS must exceed the longest developer, QA or review run ({longest:.0f} s: "
                 "ODIN_DEVELOPER_TIMEOUT_SECONDS, the install, check and QA timeouts, or the install and reviewer "
-                "timeouts, plus the clone, build, create, "
+                "timeouts, the report repair calls (ODIN_REPORT_REPAIR_ATTEMPTS x "
+                "ODIN_REPORT_REPAIR_TIMEOUT_SECONDS), plus the clone, build, create, "
                 "download and docker timeouts), or the startup sweep could remove a running sandbox"
             )
         return self

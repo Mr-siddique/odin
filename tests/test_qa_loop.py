@@ -373,7 +373,9 @@ def test_report_validation_rejects_malformed_oversized_and_forged() -> None:
         "changes without blocking": raw(report(decision="changes_requested")),
         "no evidence": raw(report(decision="changes_requested", findings=[finding(evidence="\x00​ ")])),
         "bad id": raw(report(decision="changes_requested", findings=[finding("../etc")])),
-        "string line": raw(report(decision="changes_requested", findings=[finding(line="12")])),
+        "word line": raw(report(decision="changes_requested", findings=[finding(line="twelve")])),
+        "null evidence": raw(report(decision="changes_requested", findings=[finding(evidence=None)])),
+        "null decision": raw(report(decision=None)),
         "huge text": raw(report(decision="changes_requested", findings=[finding(reasoning="x" * 4001)])),
     }
     for name, data in cases.items():
@@ -467,7 +469,8 @@ async def test_qa_approval_is_bound_to_the_tested_sha_and_requirements_version(
     # The run: Odin's checks first (install, then the check), then QA's Claude Code with the QA model.
     ws = rig.ws
     commands = [c for c, _ in ws.commands]
-    qa_cmd = claude_command(dev.BINARY, settings, model=settings.qa_model, max_turns=settings.qa_max_turns)
+    qa_cmd = claude_command(dev.BINARY, settings, model=settings.qa_model, max_turns=settings.qa_max_turns,
+                            persist_session=True)  # fmt: skip
     assert commands.index("uv sync") < commands.index(TEST_CMD) < commands.index(qa_cmd)
     assert (qa_cmd, settings.qa_timeout_seconds) in ws.commands
     assert "--max-turns 100" in qa_cmd and "--strict-mcp-config" in qa_cmd and "--bare" in qa_cmd

@@ -48,7 +48,12 @@ from typing import Any
 import structlog
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from odin.agents.claude_review import REVIEW_REPORT_FILE, review_system_prompt, review_user_prompt
+from odin.agents.claude_review import (
+    REVIEW_REPORT_EXAMPLE,
+    REVIEW_REPORT_FILE,
+    review_system_prompt,
+    review_user_prompt,
+)
 from odin.config import Settings
 from odin.db.models import Task
 from odin.domain.gates import ApprovalKind
@@ -82,7 +87,7 @@ REVIEW_OUTCOME_CHECKPOINT = "review.outcome"
 REVIEW_ROLE = AgentRole(
     name=ROLE, prefix="review", title="review", agent="reviewer ", state=TaskState.REVIEW_IN_PROGRESS,
     started_checkpoint=REVIEW_STARTED_CHECKPOINT, outcome_checkpoint=REVIEW_OUTCOME_CHECKPOINT,
-    report_file=REVIEW_REPORT_FILE, report_model=ReviewReport,
+    report_file=REVIEW_REPORT_FILE, report_model=ReviewReport, report_example=REVIEW_REPORT_EXAMPLE,
     limits=lambda s: AgentLimits(model=s.reviewer_model, max_turns=s.reviewer_max_turns,
                                  timeout_seconds=s.reviewer_timeout_seconds),
 )  # fmt: skip

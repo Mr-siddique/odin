@@ -19,6 +19,14 @@ from odin.domain.agent_docs import DEFAULT_COMMENT_TEMPLATE, ready_docs, render_
 from odin.domain.budget import budget_exhausted, render_budget_comment
 from odin.domain.developer import render_edit_relabel
 from odin.domain.pr import stale_pr_note
+from odin.domain.resume import (
+    REQUIREMENTS_ACCEPTED_EVENT,
+    RESUMED_EVENT,
+    ResumeFacts,
+    context_fingerprint,
+    resume_target,
+    same_requirements,
+)
 from odin.domain.states import TaskState
 from odin.domain.trust import is_trusted_commenter
 from odin.github.client import GitHubGateway, IssueSnapshot, RepoFile
@@ -35,6 +43,7 @@ from odin.orchestrator.environment import check_repo_environment, render_missing
 from odin.orchestrator.reminders import schedule_reminders
 from odin.sandbox.clone import branch_for_issue
 from odin.services.budget import budget_for, task_spend
+from odin.services.resume import accepted_fingerprint, latest_block, latest_qa_verdict, latest_resume_point
 from odin.services.tasks import current_trigger, record_event, transition
 
 log = structlog.get_logger()
@@ -378,10 +387,20 @@ async def run_context_validation(
             if head:
                 # Review 22 M2: the superseded run's push is recorded here (its own step could not).
                 task.branch_name, task.head_sha = branch, head
-            _accept_requirements(session, task, verdict)
+            _accept_requirements(session, task, verdict, issue_fingerprint(snapshot, settings))
             await transition(session, task, TaskState.BLOCKED, "issue edited: waiting for the label to continue")
             return
-        _accept_requirements(session, task, verdict)
+        fingerprint = issue_fingerprint(snapshot, settings)
+        resume = await _resume_target(session, task, github, verdict, fingerprint)
+        if resume is not None:
+            # Decision 33 (ADR-0023): the re-trigger resumes the QA or review step whose agent failed,
+            # on the same commit and requirements (same ``requirements_version``: their approvals stand).
+            record_stale()
+            sha = task.head_sha or ""
+            await transition(session, task, TaskState.READY_TO_START, "context unchanged since the failed step")
+            await transition(session, task, resume, f"re-trigger: resuming {resume.value} on {sha[:12]}")
+            return
+        _accept_requirements(session, task, verdict, fingerprint)
         record_stale()
         await transition(session, task, TaskState.READY_TO_START, "context sufficient")
         return
@@ -428,15 +447,64 @@ async def run_context_validation(
     schedule_reminders(task, now, settings.clarification_reminder_delays_hours)
 
 
-def _accept_requirements(session: AsyncSession, task: Task, verdict: ContextVerdict) -> None:
-    """Record the validated requirements (a new ``requirements_version``: approvals given before
-    are void, ADR-0006/0005)."""
-    task.validated_requirements = {
+def _requirements(verdict: ContextVerdict) -> dict[str, object]:
+    return {
         "issue_type": verdict.issue_type,
         "requirements": verdict.requirements,
         "acceptance_criteria": verdict.acceptance_criteria,
     }
+
+
+def issue_fingerprint(snapshot: IssueSnapshot, settings: Settings) -> str:
+    """What the validator read (``trusted_view``: title, body, trusted comments), without Odin's own
+    comments (decision 33: Odin's failure comment must not count as a change)."""
+    comments = [c.body for c in snapshot.comments if not is_odin_identity(settings, login=c.author,
+                                                                           via_app_id=c.via_app_id)]  # fmt: skip
+    return context_fingerprint(snapshot.title, snapshot.body, comments)
+
+
+async def _resume_target(
+    session: AsyncSession, task: Task, github: GitHubGateway, verdict: ContextVerdict, fingerprint: str
+) -> TaskState | None:
+    """Decision 33 (ADR-0023): the failed QA or review step to resume after this re-trigger, or None
+    (the full flow). Database facts first; the branch's live head is read from GitHub only when
+    nothing else refuses. A refusal is recorded (``loop.resume_refused``) when a resume point exists."""
+    point = await latest_resume_point(session, task.id)
+    if point is None:
+        return None
+    blocked_from, before = await latest_block(session, task.id)
+    accepted = await accepted_fingerprint(session, task.id, task.requirements_version)
+    unchanged = accepted == fingerprint or same_requirements(task.validated_requirements, _requirements(verdict))
+    facts = ResumeFacts(
+        point=point, blocked_from=blocked_from, before_block=before, head_sha=task.head_sha,
+        requirements_version=task.requirements_version, live_head=point.sha, requirements_unchanged=unchanged,
+        latest_qa=await latest_qa_verdict(session, task),
+    )  # fmt: skip
+    decision = resume_target(facts)
+    live: str | None = None
+    if decision.state is not None:
+        live = await github.branch_head(task.repository.full_name, branch_for_issue(task.issue_number))
+        decision = resume_target(dataclasses.replace(facts, live_head=live))
+    event = point.as_payload() | {
+        "reason": decision.reason,
+        "live_head": live,
+        "fingerprint_match": accepted == fingerprint,
+    }
+    if decision.state is None:
+        log.info("context.resume_refused", task_id=task.id, reason=decision.reason)
+        record_event(session, task, "loop.resume_refused", event)
+        return None
+    record_event(session, task, RESUMED_EVENT, event)
+    return decision.state
+
+
+def _accept_requirements(session: AsyncSession, task: Task, verdict: ContextVerdict, fingerprint: str) -> None:
+    """Record the validated requirements (a new ``requirements_version``: approvals given before
+    are void, ADR-0006/0005) and the fingerprint of the issue they were derived from (decision 33)."""
+    task.validated_requirements = _requirements(verdict)
     task.requirements_version += 1
+    record_event(session, task, REQUIREMENTS_ACCEPTED_EVENT,
+                 {"requirements_version": task.requirements_version, "fingerprint": fingerprint})  # fmt: skip
     if task.branch_name:
         # Re-validated after a mid-run edit: the developer resumes this branch with the delta.
         record_event(session, task, "requirements.revised", {"requirements_version": task.requirements_version})

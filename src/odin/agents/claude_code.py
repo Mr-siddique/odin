@@ -20,6 +20,7 @@ fetched 2026-12-04) and observed with the pinned 2.1.332 binary:
 """
 
 import json
+import re
 import shlex
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -79,15 +80,26 @@ def claude_env(settings: Settings, model: str | None = None) -> dict[str, str]:
     }
 
 
+# A Claude Code session id as Odin accepts it from the (sandbox-writable) event stream before passing
+# it back to ``--resume`` (a UUID in practice).
+SESSION_ID_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z-]{7,63}$")
+
+
 def claude_argv(
-    binary: str, settings: Settings, *, model: str | None = None, max_turns: int | None = None
-) -> list[str]:
+    binary: str, settings: Settings, *, model: str | None = None, max_turns: int | None = None,
+    persist_session: bool = False, resume: str | None = None,
+) -> list[str]:  # fmt: skip
     """The hardened command line (module docstring). ``model``/``max_turns``: another step's (QA);
-    default the developer's."""
+    default the developer's. ``persist_session``: keep the session in the sandbox's home (the
+    read-only roles, so a report repair can ``--resume`` it, ADR-0023; the sandbox and its home are
+    destroyed after the step); ``resume``: continue that session (a validated id)."""
+    if resume is not None and not SESSION_ID_RE.fullmatch(resume):
+        raise ValueError("invalid Claude Code session id")
     return [
         binary,
         "--bare",
         "-p",
+        *(("--resume", resume) if resume else ()),
         "--output-format", "stream-json",
         "--verbose",
         "--model", model or settings.developer_model,
@@ -96,17 +108,22 @@ def claude_argv(
         "--permission-prompts", "none",
         "--setting-sources", "user",
         "--strict-mcp-config",
-        "--no-session-persistence",
+        *(() if persist_session or resume else ("--no-session-persistence",)),
         "--append-system-prompt-file", SYSTEM_FILE,
         "--disallowedTools", *DISALLOWED_TOOLS,
     ]  # fmt: skip
 
 
-def claude_command(binary: str, settings: Settings, *, model: str | None = None, max_turns: int | None = None) -> str:
+def claude_command(
+    binary: str, settings: Settings, *, model: str | None = None, max_turns: int | None = None,
+    persist_session: bool = False, resume: str | None = None,
+) -> str:  # fmt: skip
     """The shell command run in the workspace directory: the prompt on stdin, the event stream and
     stderr into files under ``.git/odin`` (the exec's own output is tail-capped)."""
     env = " ".join(f"{k}={shlex.quote(v)}" for k, v in claude_env(settings, model).items())
-    argv = " ".join(shlex.quote(a) for a in claude_argv(binary, settings, model=model, max_turns=max_turns))
+    args = claude_argv(binary, settings, model=model, max_turns=max_turns, persist_session=persist_session,
+                       resume=resume)  # fmt: skip
+    argv = " ".join(shlex.quote(a) for a in args)
     return f"env {env} {argv} < {PROMPT_FILE} > {STREAM_FILE} 2> {STDERR_FILE}"
 
 
@@ -285,6 +302,8 @@ class StreamSummary:
     model: str | None = None
     api_retries: int = 0
     api_error_statuses: tuple[int, ...] = field(default_factory=tuple)
+    # The run's session id (``SESSION_ID_RE``), for a report repair's ``--resume`` (ADR-0023).
+    session_id: str | None = None
 
     def as_payload(self) -> dict[str, Any]:
         return {
@@ -298,6 +317,7 @@ class StreamSummary:
             "model": self.model,
             "api_retries": self.api_retries,
             "api_error_statuses": list(self.api_error_statuses),
+            "session_id": self.session_id,
         }
 
 
@@ -315,7 +335,7 @@ def parse_stream(lines: Iterable[str]) -> StreamSummary:
     """Summarise ``stream-json`` lines (a tail: the first line may be cut, unparseable lines are
     skipped). The last ``result`` event wins."""
     result: dict[str, Any] | None = None
-    version = model = None
+    version = model = session = None
     retries = 0
     statuses: list[int] = []
     for line in lines:
@@ -329,6 +349,9 @@ def parse_stream(lines: Iterable[str]) -> StreamSummary:
         if not isinstance(event, dict):
             continue
         kind, subtype = event.get("type"), event.get("subtype")
+        sid = event.get("session_id")
+        if kind in ("result", "system") and isinstance(sid, str) and SESSION_ID_RE.fullmatch(sid):
+            session = sid
         if kind == "result":
             result = event
         elif kind == "system" and subtype == "init":
@@ -340,7 +363,7 @@ def parse_stream(lines: Iterable[str]) -> StreamSummary:
                 statuses.append(status)
     if result is None:
         return StreamSummary(claude_code_version=version, model=model, api_retries=retries,
-                             api_error_statuses=tuple(statuses))  # fmt: skip
+                             api_error_statuses=tuple(statuses), session_id=session)  # fmt: skip
     cost = result.get("total_cost_usd")
     return StreamSummary(
         result_seen=True,
@@ -353,6 +376,7 @@ def parse_stream(lines: Iterable[str]) -> StreamSummary:
         model=model,
         api_retries=retries,
         api_error_statuses=tuple(statuses),
+        session_id=session,
     )
 
 

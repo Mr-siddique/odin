@@ -25,8 +25,8 @@ REVIEW_IN_PROGRESS; caller commits):
 
 import asyncio
 import re
-from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import structlog
@@ -45,13 +45,24 @@ from odin.agents.claude_code import (
     parse_stream,
     result_text,
 )
-from odin.agents.claude_qa import GIT_STATE_COMMAND, remove_file_command
+from odin.agents.claude_qa import GIT_STATE_COMMAND, remove_file_command, report_repair_prompt
 from odin.agents.usage import report_usage
 from odin.config import Settings
 from odin.db.models import Task
 from odin.domain.agent_docs import ready_docs
 from odin.domain.developer import LIMIT_ENDS, Progress, RunEnd, render_failed, render_stopped, stop_reason_text
-from odin.domain.qa import CheckRun, Finding, InvalidAgentFile, PriorFinding, QAReport, parse_report
+from odin.domain.qa import (
+    CheckRun,
+    Finding,
+    Floor,
+    InvalidAgentFile,
+    PriorFinding,
+    QAReport,
+    floor_violation,
+    parse_report,
+    report_floor,
+)
+from odin.domain.resume import NOT_RESUMABLE_FAILURES, RESUME_POINT_EVENT, ResumePoint
 from odin.domain.states import TaskState
 from odin.github.client import GitHubGateway, IssueSnapshot
 from odin.orchestrator.comments import CLARIFICATION_MARKER, code_span, post_and_record
@@ -60,10 +71,10 @@ from odin.orchestrator.environment import block_on_environment
 from odin.redaction import printable, redact_secrets
 from odin.sandbox.clone import branch_for_issue
 from odin.sandbox.errors import RepoEnvironmentError, SandboxError, SandboxInfraError, SandboxSecurityError
-from odin.sandbox.gateway import GatewayUsage
+from odin.sandbox.gateway import GatewayLedger, GatewayUsage
 from odin.sandbox.protocols import ExecResult, Workspace, WorkspaceSpec
 from odin.services.budget import budget_for
-from odin.services.checkpoints import Checkpoint, save_checkpoint
+from odin.services.checkpoints import Checkpoint, checkpoint_scope, save_checkpoint
 from odin.services.findings import LoopContext
 from odin.services.tasks import record_event, transition
 
@@ -101,6 +112,8 @@ class AgentRole:
     report_file: str
     report_model: type[QAReport]
     limits: Callable[[Settings], AgentLimits]
+    # The report's shape as the role's prompt shows it, for a report repair call (ADR-0023).
+    report_example: Mapping[str, Any] = field(default_factory=dict)
 
 
 class AgentOutcome(BaseModel):
@@ -295,23 +308,37 @@ async def run_readonly_agent(
     await ws.write_file(SYSTEM_FILE, rules.encode())
     await ws.write_file(PROMPT_FILE, prompt.encode())
     before = await ws.exec(GIT_STATE_COMMAND, timeout=settings.sandbox_docker_timeout_seconds)
-    # Decision 22: from here on Odin never runs this agent again by itself (claim-checked).
+    # Decision 22: from here on Odin never runs this agent again by itself (claim-checked). A report
+    # repair (ADR-0023) is part of this same run, before the sandbox is destroyed.
     await save_checkpoint(role.started_checkpoint, {"run_id": run_id}, required=True)
     exited: ExecResult | None = None
+    repairs: list[dict[str, Any]] = []
     try:
-        command = claude_command(binary, settings, model=limits.model, max_turns=limits.max_turns)
+        # The session is kept (in the sandbox's home, destroyed with it) so a repair can resume it.
+        command = claude_command(binary, settings, model=limits.model, max_turns=limits.max_turns,
+                                 persist_session=True)  # fmt: skip
         exited = await ws.exec(command, timeout=limits.timeout_seconds)
         summary, _ = await read_stream(ws, 1, role.prefix)
-        events = await gateway_events(ws, role.prefix)
-        after = await ws.exec(GIT_STATE_COMMAND, timeout=settings.sandbox_docker_timeout_seconds)
-        changed = repository_changed(ws, task, before, after, role.prefix)
         report, report_error = await read_report(ws, settings, role.report_file, role.report_model)
         ledger = await ws.llm_ledger()
-        cost = await report_gateway_usage(ledger.usage, role.name)
         end = classify_run(
             timed_out=exited.timed_out, exit_code=exited.exit_code, summary=summary or StreamSummary(),
             over_budget=budget_refused(ledger.budget_stop),
         )  # fmt: skip
+        if end is RunEnd.COMPLETED and report is None and settings.report_repair_attempts > 0:
+            # Decision 33: a formatting slip never stops the pipeline by itself.
+            fixed = await repair_report(
+                ws, settings, task, role=role, binary=binary, prompt=prompt, error=report_error or "invalid report",
+                session_id=(summary or StreamSummary()).session_id, attempts=repairs,
+            )  # fmt: skip
+            report, report_error, ledger = fixed.report, fixed.error, fixed.ledger
+            if fixed.over_budget:
+                end = RunEnd.BUDGET
+        events = await gateway_events(ws, role.prefix)
+        # After any repair: the git state covers the repair calls too (audit; nothing is exported).
+        after = await ws.exec(GIT_STATE_COMMAND, timeout=settings.sandbox_docker_timeout_seconds)
+        changed = repository_changed(ws, task, before, after, role.prefix)
+        cost = await report_gateway_usage(ledger.usage, role.name)
     except SandboxSecurityError:
         raise
     except Exception as exc:
@@ -325,9 +352,12 @@ async def run_readonly_agent(
         except Exception:
             log.warning(f"{role.prefix}.usage_unreadable", container=ws.name, exc_info=True)
         error = printable(redact_secrets(f"{type(exc).__name__}: {exc}"))[:500]
+        broken: dict[str, Any] = {"error": error}
+        if repairs:
+            broken["report_repairs"] = repairs  # R7: the repair audit survives a broken sandbox
         if over:
-            return outcome("limit", RunEnd.BUDGET, cost=cost, payload={"error": error})
-        return outcome("failed", RunEnd.FAILED, failure=f"{role.name}_error", cost=cost, payload={"error": error})
+            return outcome("limit", RunEnd.BUDGET, cost=cost, payload=broken)
+        return outcome("failed", RunEnd.FAILED, failure=f"{role.name}_error", cost=cost, payload=broken)
     payload: dict[str, Any] = {
         "exit_code": exited.exit_code, "timed_out": exited.timed_out,
         "duration_seconds": round(exited.duration_seconds, 1), "repository_changed": changed,
@@ -335,6 +365,8 @@ async def run_readonly_agent(
                              for e in events if e.get("event") == "refused"][-10:],
         **(summary or StreamSummary()).as_payload(),
     }  # fmt: skip
+    if repairs:
+        payload["report_repairs"] = repairs
     if end in LIMIT_ENDS:
         return outcome("limit", end, cost=cost, payload=payload)
     if end is RunEnd.FAILED:
@@ -343,6 +375,93 @@ async def run_readonly_agent(
         return outcome("failed", RunEnd.FAILED, failure=f"{role.name}_report_invalid", cost=cost,
                        payload=payload | {"report_error": report_error})  # fmt: skip
     return outcome("verdict", end, cost=cost, report=report.model_dump(mode="json"), payload=payload)
+
+
+@dataclass(frozen=True)
+class RepairResult:
+    report: QAReport | None
+    error: str | None
+    ledger: GatewayLedger
+    over_budget: bool = False
+
+
+async def _original_floor(ws: Workspace, report_file: str) -> Floor | None:
+    """The agent's own report as it left it, read once before any repair (R1); None if missing,
+    unreadable or not a JSON object."""
+    try:
+        return report_floor(await ws.read_file(report_file))
+    except (FileNotFoundError, SandboxError):
+        return None
+
+
+async def repair_report(
+    ws: Workspace, settings: Settings, task: Task, *, role: AgentRole, binary: str, prompt: str, error: str,
+    session_id: str | None, attempts: list[dict[str, Any]],
+) -> RepairResult:  # fmt: skip
+    """Decision 33 (ADR-0023): the agent finished normally but its report is missing or invalid. Up
+    to ``ODIN_REPORT_REPAIR_ATTEMPTS`` short follow-up Claude Code calls in the same sandbox (same
+    gateway and budget, the role's model and rules, ``ODIN_REPORT_REPAIR_MAX_TURNS`` /
+    ``ODIN_REPORT_REPAIR_TIMEOUT_SECONDS``), each told Odin's validation errors and the schema and to
+    rewrite only the report file.
+
+    - ``--resume`` of the agent's session when its id is known. A resumed call that FAILED is redone
+      at once as a fresh call within the attempt; one that ended otherwise without completing (time,
+      turns) makes later attempts fresh (R6).
+    - After every call the report is read and checked against the ORIGINAL report's floor (R1,
+      ``domain.qa.floor_violation``): a repair may never be more permissive than what the agent first
+      wrote, and with no readable original a fresh call may only request changes. A valid report ends
+      the repair at once, so a fresh call never overwrites one (R5).
+    - Every attempt is appended to ``attempts`` (caller-owned, so the audit survives an exception,
+      R7) for the ``<role>.report_repair`` events (Odin's own strings only)."""
+    limits = role.limits(settings)
+    floor = await _original_floor(ws, role.report_file)
+    ledger = await ws.llm_ledger()
+    resume = session_id
+    for attempt in range(1, settings.report_repair_attempts + 1):
+        if budget_refused(ledger.budget_stop):
+            return RepairResult(None, error, ledger, over_budget=True)
+        entry: dict[str, Any] = {"attempt": attempt, "errors": error}
+        attempts.append(entry)
+        modes: list[str | None] = [resume, None] if resume else [None]
+        end = RunEnd.FAILED
+        for mode in modes:
+            text = report_repair_prompt(report_file=role.report_file, errors=[error], example=role.report_example,
+                                        resumed=mode is not None, task_prompt=prompt)  # fmt: skip
+            await ws.write_file(PROMPT_FILE, text.encode())
+            command = claude_command(binary, settings, model=limits.model, max_turns=settings.report_repair_max_turns,
+                                     persist_session=True, resume=mode)  # fmt: skip
+            entry["mode"] = "resume" if mode is not None else "fresh"
+            exited = await ws.exec(command, timeout=settings.report_repair_timeout_seconds)
+            summary, _ = await read_stream(ws, 1, role.prefix)
+            ledger = await ws.llm_ledger()
+            end = classify_run(
+                timed_out=exited.timed_out, exit_code=exited.exit_code, summary=summary or StreamSummary(),
+                over_budget=budget_refused(ledger.budget_stop),
+            )  # fmt: skip
+            entry["end"] = end.value
+            if end is RunEnd.BUDGET:
+                entry["outcome"] = "budget"
+                return RepairResult(None, error, ledger, over_budget=True)
+            report, new_error = await read_report(ws, settings, role.report_file, role.report_model)
+            if report is not None and (violation := floor_violation(report, floor, resumed=mode is not None)):
+                report, new_error = None, violation
+            if report is not None:
+                entry["outcome"] = "valid"
+                log.info(f"{role.prefix}.report_repaired", task_id=task.id, attempt=attempt)
+                return RepairResult(report, None, ledger)
+            error = new_error or "invalid report"
+            entry["report_error"] = error
+            if mode is not None:
+                resume = None if end is not RunEnd.COMPLETED else resume
+                if end is RunEnd.FAILED:
+                    # The session could not be resumed (or the call broke): the fresh form, same attempt.
+                    log.info(f"{role.prefix}.report_repair_resume_failed", task_id=task.id, attempt=attempt)
+                    entry["resume_failed"] = True
+                    continue
+            break
+        entry["outcome"] = "invalid"
+        log.warning(f"{role.prefix}.report_repair_failed", task_id=task.id, attempt=attempt, error=error)
+    return RepairResult(None, error, ledger)
 
 
 def repository_changed(ws: Workspace, task: Task, before: ExecResult, after: ExecResult, prefix: str) -> bool:
@@ -449,6 +568,14 @@ async def finish_stop_or_failure(
     if payload.pop("repository_changed", False):
         record_event(session, task, f"{role.prefix}.repository_changed",
                      {"tested_sha": outcome.tested_sha, "run_id": payload.get("run_id")})  # fmt: skip
+    repairs = payload.pop("report_repairs", None)
+    if isinstance(repairs, list):
+        # Decision 33: one event per repair attempt (Odin's own error strings and outcomes).
+        for attempt in repairs:
+            if isinstance(attempt, dict):
+                record_event(session, task, f"{role.prefix}.report_repair",
+                             attempt | {"run_id": payload.get("run_id"), "tested_sha": outcome.tested_sha})  # fmt: skip
+        payload["report_repair_attempts"] = len(repairs)
 
     if outcome.kind == "limit":
         limits = role.limits(settings)
@@ -459,6 +586,7 @@ async def finish_stop_or_failure(
         await post_comment(session, task, github, settings, claimed_version, f"{CLARIFICATION_MARKER}\n{text}",
                            f"{role.prefix}_{outcome.end.value}")  # fmt: skip
         record_event(session, task, f"{role.prefix}.stopped", payload | {"end": outcome.end.value})
+        await record_resume_point(session, task, role)
         await transition(session, task, TaskState.BLOCKED, f"{role.title} stopped: {reason}")
         return None
 
@@ -469,9 +597,23 @@ async def finish_stop_or_failure(
         await post_comment(session, task, github, settings, claimed_version, f"{CLARIFICATION_MARKER}\n{text}",
                            f"{role.prefix}_failed")  # fmt: skip
         record_event(session, task, f"{role.prefix}.failed", payload | {"failure": failure})
+        if failure not in NOT_RESUMABLE_FAILURES:
+            await record_resume_point(session, task, role)
         await transition(session, task, TaskState.BLOCKED, f"{role.title} failed: {failure}")
         return None
     return payload
+
+
+async def record_resume_point(session: AsyncSession, task: Task, role: AgentRole) -> None:
+    """Decision 33 (ADR-0023): this step instance blocks on its own agent's failure or stop; a
+    re-trigger may resume right here if nothing it depended on changed (``domain.resume``). Called
+    after the comment, right before the BLOCKED transition, so ``scope`` is the transition that
+    started this step."""
+    if not task.head_sha:
+        return
+    scope = await checkpoint_scope(session, task.id)
+    point = ResumePoint(role.state, task.head_sha, task.requirements_version, scope)
+    record_event(session, task, RESUME_POINT_EVENT, point.as_payload())
 
 
 def progress_line(branch_span: str) -> str:

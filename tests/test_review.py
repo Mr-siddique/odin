@@ -149,7 +149,8 @@ async def test_review_approval_is_bound_to_the_sha_and_approves(
     # The run: Odin installs (zero tokens) but does not re-run the checks; the reviewer model and limits.
     ws = rig.ws
     commands = [c for c, _ in ws.commands]
-    cmd = claude_command(dev.BINARY, settings, model=settings.reviewer_model, max_turns=settings.reviewer_max_turns)
+    cmd = claude_command(dev.BINARY, settings, model=settings.reviewer_model, max_turns=settings.reviewer_max_turns,
+                         persist_session=True)  # fmt: skip
     assert "uv sync" in commands and TEST_CMD not in commands
     assert (cmd, settings.reviewer_timeout_seconds) in ws.commands
     assert ws.exported == 0 and rig.publisher.calls == [] and ws.destroyed == 1
@@ -241,6 +242,7 @@ def test_review_report_validation() -> None:
         rreport(decision="approve", findings=[rfinding()]),  # inconsistent decision
         rreport(decision="changes_requested", findings=[rfinding(), rfinding()]),  # duplicate ids
         rreport(decision="approve", extra="x"),  # unknown field
+        rreport(decision="approve", commit_sha=None),  # a required field null
         b"x" * (10**5 + 1),
     ]
     for data in bad:

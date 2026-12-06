@@ -17,11 +17,12 @@ Pure: no I/O. Holds
 """
 
 import hashlib
+import json
 import re
 import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Annotated, Any, ClassVar, Literal
+from typing import Annotated, Any, ClassVar, Literal, get_args
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError, model_validator
 
@@ -93,9 +94,23 @@ def tail(text: str, limit: int) -> str:
     return text if len(text) <= limit else "…" + text[-(limit - 1) :]
 
 
+# Odin's own validation messages (R3): the only ``value_error`` texts a validation summary may repeat
+# (to the repair call and in events). Never agent text.
+MSG_EMPTY = "must not be empty"
+MSG_IDS_UNIQUE = "finding ids must be unique"
+MSG_ODIN_IDS = "finding ids starting with 'odin-' are Odin's own"
+MSG_REVIEW_IDS = "finding ids starting with 'review-' are the reviewer's"
+MSG_ID_PREFIX = "finding ids must start with 'review-'"
+MSG_APPROVE_WITH_BLOCKING = "decision approve with a blocking finding"
+MSG_CHANGES_WITHOUT_BLOCKING = "decision changes_requested needs at least one blocking finding"
+MSG_ANSWER_ONCE = "each finding is answered once"
+ODIN_MESSAGES = frozenset({MSG_EMPTY, MSG_IDS_UNIQUE, MSG_ODIN_IDS, MSG_REVIEW_IDS, MSG_ID_PREFIX,
+                           MSG_APPROVE_WITH_BLOCKING, MSG_CHANGES_WITHOUT_BLOCKING, MSG_ANSWER_ONCE})  # fmt: skip
+
+
 def _required(value: str) -> str:
     if not value:
-        raise ValueError("must not be empty")
+        raise ValueError(MSG_EMPTY)
     return value
 
 
@@ -119,8 +134,67 @@ FindingId = Annotated[str, Field(pattern=FINDING_ID_PATTERN)]
 Severity = Literal["blocking", "non_blocking"]
 
 
+_INT_TEXT_RE = re.compile(r"^-?[0-9]{1,9}$")
+_BOOL_TEXT = {"true": True, "false": False}
+
+
+def _base_type(annotation: Any) -> Any:
+    """``str``/``int``/``bool`` for a plain or optional annotation of that type, else None."""
+    if annotation in (str, int, bool):
+        return annotation
+    args = [a for a in get_args(annotation) if a is not type(None)]
+    return args[0] if len(args) == 1 and args[0] in (str, int, bool) else None
+
+
+def tolerate(model: type[BaseModel], data: Any) -> Any:
+    """Harmless deviations in an agent's message, normalised before strict validation (decision 33,
+    ADR-0023). Pure; anything else is left for the schema to refuse.
+
+    - ``null`` for an optional field with a non-null default (optional text ``""``, lists) means
+      "not given": the default applies. ``null`` for a nullable field (``file``, ``line``) stays
+      None. Required fields are never filled in: ``null`` or empty stays an error.
+    - Unknown keys are passed through unchanged, so the schema refuses them (``extra="forbid"``).
+    - An optional free-text field given a number gets its decimal text; an integer field given a
+      string of digits (``"line": "12"``, as the prompt's placeholder reads) gets the number; a
+      boolean field given ``"true"``/``"false"`` gets the boolean. Enums (verdict, severity, status)
+      are never coerced: an unreadable verdict is never turned into anything."""
+    if not isinstance(data, dict):
+        return data
+    out: dict[str, Any] = {}
+    for key, value in data.items():
+        field = model.model_fields.get(key) if isinstance(key, str) else None
+        if field is None:
+            out[key] = value  # unknown: left for ``extra="forbid"`` to refuse
+            continue
+        optional = not field.is_required()
+        if value is None:
+            if optional and (field.default_factory is not None or field.default is not None):
+                continue
+            out[key] = value
+            continue
+        kind = _base_type(field.annotation)
+        if kind is str and optional and type(value) in (int, float):
+            value = str(value)
+        elif kind is int and isinstance(value, str) and _INT_TEXT_RE.fullmatch(value.strip()):
+            value = int(value.strip())
+        elif kind is bool and isinstance(value, str) and value.strip().lower() in _BOOL_TEXT:
+            value = _BOOL_TEXT[value.strip().lower()]
+        out[key] = value
+    return out
+
+
 class _Strict(BaseModel):
+    """An agent-written message (decision 33, ADR-0023): strict types, but harmless deviations are
+    normalised before validation (``tolerate``) instead of failing the whole report. Unknown keys
+    are still refused (a misspelled verdict key must never leave a permissive one in charge); the
+    report repair round fixes them."""
+
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _tolerate(cls, data: Any) -> Any:
+        return tolerate(cls, data)
 
 
 class Finding(_Strict):
@@ -170,18 +244,18 @@ class QAReport(_Strict):
     def _consistent(self) -> "QAReport":
         ids = [f.id for f in self.findings]
         if len(ids) != len(set(ids)):
-            raise ValueError("finding ids must be unique")
+            raise ValueError(MSG_IDS_UNIQUE)
         if any(i.startswith(ODIN_ID_PREFIX) for i in ids):
-            raise ValueError(f"finding ids starting with {ODIN_ID_PREFIX!r} are Odin's own")
+            raise ValueError(MSG_ODIN_IDS)
         if self.ID_PREFIX is None and any(i.startswith(REVIEW_ID_PREFIX) for i in ids):
-            raise ValueError(f"finding ids starting with {REVIEW_ID_PREFIX!r} are the reviewer's")
+            raise ValueError(MSG_REVIEW_IDS)
         if self.ID_PREFIX is not None and any(not i.startswith(self.ID_PREFIX) for i in ids):
-            raise ValueError(f"finding ids must start with {self.ID_PREFIX!r}")
+            raise ValueError(MSG_ID_PREFIX)
         blocking = any(f.severity == "blocking" for f in self.findings)
         if self.decision == "approve" and blocking:
-            raise ValueError("decision approve with a blocking finding")
+            raise ValueError(MSG_APPROVE_WITH_BLOCKING)
         if self.decision == "changes_requested" and not blocking:
-            raise ValueError("decision changes_requested needs at least one blocking finding")
+            raise ValueError(MSG_CHANGES_WITHOUT_BLOCKING)
         return self
 
 
@@ -226,7 +300,7 @@ class DeveloperResponses(_Strict):
     def _unique(self) -> "DeveloperResponses":
         ids = [r.finding_id for r in self.responses]
         if len(ids) != len(set(ids)):
-            raise ValueError("each finding is answered once")
+            raise ValueError(MSG_ANSWER_ONCE)
         return self
 
 
@@ -257,8 +331,69 @@ def _validation_summary(exc: ValidationError) -> str:
             str(x) if isinstance(x, int) or x in _KNOWN_FIELDS else "<other>" for x in e["loc"]
         )  # fmt: skip
         kind = e["type"] if _ERROR_TYPE_RE.fullmatch(e["type"]) else "invalid"
+        if kind == "value_error":
+            # R3: only Odin's own messages (``ODIN_MESSAGES``) are repeated, never agent text.
+            error = (e.get("ctx") or {}).get("error")
+            message = str(error) if error is not None else ""
+            if message in ODIN_MESSAGES:
+                kind = f"{kind} ({message})"
         parts.append(f"{loc or '<root>'}: {kind}")
-    return "; ".join(parts)[:500]
+    return "; ".join(parts)[:700]
+
+
+_FENCE_RE = re.compile(rb"^\s*```[A-Za-z0-9_-]*[ \t]*\r?\n(.*?)\r?\n\s*```\s*$", re.DOTALL)
+
+
+def _unwrap(raw: bytes) -> bytes:
+    """Decision 33: a UTF-8 byte-order mark and one Markdown code fence around the whole file (a
+    common slip: the agent writes the JSON as it would show it in a reply) are removed."""
+    raw = raw.removeprefix(b"\xef\xbb\xbf")
+    fenced = _FENCE_RE.fullmatch(raw)
+    return fenced.group(1) if fenced else raw
+
+
+@dataclass(frozen=True)
+class Floor:
+    """What an agent's original report already asked for (R1): a repair may never be more permissive."""
+
+    requested: bool
+    blocking: int
+
+
+def report_floor(raw: bytes) -> Floor | None:
+    """The original report read without any schema (``json.loads`` after ``_unwrap``); None unless it
+    is a JSON object. ``requested``: its decision is ``changes_requested`` or any finding is blocking;
+    ``blocking``: how many findings are blocking."""
+    try:
+        data = json.loads(_unwrap(raw))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    findings = data.get("findings")
+    items = findings if isinstance(findings, list) else []
+    blocking = sum(1 for f in items if isinstance(f, dict) and f.get("severity") == "blocking")
+    return Floor(requested=data.get("decision") == "changes_requested" or blocking > 0, blocking=blocking)
+
+
+def floor_violation(report: QAReport, floor: Floor | None, *, resumed: bool) -> str | None:
+    """Odin's reason why a repaired ``report`` is refused (R1), else None. Against the ORIGINAL
+    report's floor: a report that asked for changes stays ``changes_requested`` with at least as many
+    blocking findings; with no readable original, a fresh (not resumed) repair may only request
+    changes."""
+    blocking = sum(1 for f in report.findings if f.severity == "blocking")
+    if floor is not None and floor.requested:
+        if report.decision != "changes_requested" or blocking < floor.blocking:
+            return (
+                "a repaired report may not be more permissive than the original: decision changes_requested "
+                f"with at least {max(floor.blocking, 1)} blocking findings"
+            )
+    if floor is None and not resumed and report.decision == "approve":
+        return MSG_FRESH_ONLY_CHANGES
+    return None
+
+
+MSG_FRESH_ONLY_CHANGES = "a report written from scratch by a repair call may only request changes"
 
 
 def parse_report(raw: bytes, *, max_bytes: int, tested_sha: str, model: type[QAReport] = QAReport) -> QAReport:
@@ -268,7 +403,7 @@ def parse_report(raw: bytes, *, max_bytes: int, tested_sha: str, model: type[QAR
     if len(raw) > max_bytes:
         raise InvalidAgentFile(f"report larger than {max_bytes} bytes")
     try:
-        report = model.model_validate_json(raw)
+        report = model.model_validate_json(_unwrap(raw))
     except ValidationError as exc:
         raise InvalidAgentFile(f"report does not match the schema ({_validation_summary(exc)})") from None
     if report.commit_sha != tested_sha:
@@ -281,7 +416,7 @@ def parse_responses(raw: bytes, *, max_bytes: int, open_ids: Iterable[str]) -> D
     if len(raw) > max_bytes:
         raise InvalidAgentFile(f"responses larger than {max_bytes} bytes")
     try:
-        parsed = DeveloperResponses.model_validate_json(raw)
+        parsed = DeveloperResponses.model_validate_json(_unwrap(raw))
     except ValidationError as exc:
         raise InvalidAgentFile(f"responses do not match the schema ({_validation_summary(exc)})") from None
     expected = set(open_ids)

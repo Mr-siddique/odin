@@ -110,6 +110,7 @@ def test_qa7_f4_invalid_file_reason_carries_no_agent_text(which: str) -> None:
     else:  # pragma: no cover
         pytest.fail("not refused")
     assert "\x1b" not in reason and "‮" not in reason and "ghp_" not in reason
+    assert "<other>" in reason  # the agent-chosen key, in Odin's words
 
 
 # --- F5: two configured checks can get the same finding id ------------------------------------------
