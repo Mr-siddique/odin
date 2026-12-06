@@ -14,6 +14,13 @@ uv run pytest -q -m "docker or online"   # sandbox integration tests: need Docke
 
 The default `pytest` run skips the `docker` and `online` tests (`addopts` in `pyproject.toml`). To run Odin itself, follow [Getting started](README.md#getting-started).
 
+## Testing against real GitHub
+
+- Use a **separate dev GitHub App** (private, its own webhook secret and key) and a **throwaway test repository** prepared with the [setup script](docs/operating.md#prepare-the-target-repository). Install the dev App only on that repository.
+- Never point a dev instance at real repositories: its agents push branches and open PRs there.
+- Keep the budget small, for example `ODIN_TASK_BUDGET_USD=1`.
+- The one live model test is opt-in: `ODIN_TEST_ANTHROPIC_LIVE=1 uv run pytest -q tests/test_claude_context.py` (it reads `ODIN_ANTHROPIC_API_KEY`). There is no automated test against live GitHub.
+
 ## Definition of done
 
 A change is ready when:

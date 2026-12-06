@@ -6,6 +6,7 @@ Odin turns GitHub issues into reviewed pull requests. Label an issue `agent` (or
 
 - Product spec: [project.md](project.md)
 - Security policy, threat model and operator responsibilities: [SECURITY.md](SECURITY.md)
+- Using Odin (triggers, questions, blocked tasks, models and budget, task API, troubleshooting): [docs/usage.md](docs/usage.md)
 - Operating Odin (enabling repositories, target-repo rules, CI secrets, workers): [docs/operating.md](docs/operating.md)
 - Contributing: [CONTRIBUTING.md](CONTRIBUTING.md)
 - Design record: [docs/agents/](docs/agents/) (guardrails, current state, decision records). It is written primarily for AI coding agents working on Odin, and is also the project's design record.
@@ -85,7 +86,7 @@ Run every command from the root of the Odin checkout: `.env` and a relative key 
 8. **Prepare a target repository and trigger Odin.**
    - Commit an agent guide, `.odin/Dockerfile` and `.odin/checks.toml` to its **default branch**. The setup script writes and verifies them: `cd /path/to/target-repo && sh /path/to/odin/prompts/setup-target-repo.sh` (details in [docs/operating.md](docs/operating.md#prepare-the-target-repository)).
    - Create the trigger label in that repository (Issues → Labels → New label `agent`, or `gh label create agent`).
-   - As a repository insider, label an issue `agent`, or comment with a line that starts with `/odin`. Odin comments on the issue as it works, and opens a PR when QA and the reviewer approve.
+   - As a repository insider, label an issue `agent`, or comment with a line that starts with `/odin`. Odin comments on the issue as it works, and opens a PR when QA and the reviewer approve. See [docs/usage.md](docs/usage.md).
 
 ## Configuration
 
@@ -94,7 +95,7 @@ Every setting has a default in [`src/odin/config.py`](src/odin/config.py). To ov
 ## Security and operations
 
 - [SECURITY.md](SECURITY.md): how to report a vulnerability, the threat model, and what you as the operator must do (private App, CI secrets, a dedicated Docker host, the sandbox network mode, keeping the API off the internet).
-- [docs/operating.md](docs/operating.md): enabling repositories and the repository API, the rules for `.odin/` and the setup script, keeping CI secrets away from Odin's branches and PRs, and running workers.
+- [docs/operating.md](docs/operating.md): enabling repositories and the repository API, the rules for `.odin/` and the setup script, keeping CI secrets away from Odin's branches and PRs, running workers, and updating Odin.
 
 ## Development
 
