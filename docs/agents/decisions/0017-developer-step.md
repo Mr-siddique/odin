@@ -122,13 +122,13 @@ The worker registers READY_TO_START and IMPLEMENTING only when an Anthropic key 
 ### Push target and CI secrets (decision 21)
 Odin pushes `odin/issue-<n>` to the **same repository**, not to a fork.
 
-- **Threat.** An issue can be written to steer the agent (prompt injection), so that it changes scripts the repository's CI runs on push: test scripts, build files, package manifests, hooks run by tooling. A CI workflow that exposes secrets to `odin/**` pushes would then run attacker-influenced code with those secrets.
+- **Threat.** An issue can be written to steer the agent (prompt injection), so that it changes scripts the repository's CI runs on push or on the PR Odin opens from the branch: test scripts, build files, package manifests, hooks run by tooling. A CI workflow that exposes secrets to `odin/**` pushes, or to `pull_request` runs of Odin's PR (a same-repository PR gets the repository's secrets), would then run attacker-influenced code with those secrets.
 - **Mitigations in Odin.**
   - Only repository insiders can trigger a task (ADR-0010). Only trusted comments reach the agent (ADR-0007).
   - Hidden HTML comments are stripped from the issue text, so nothing a triager cannot see reaches the agent.
   - A push that changes `.github/workflows/` is refused by GitHub, because the App lacks the `workflows` permission. Odin treats that, like every other policy rejection, as permanent: comment and BLOCKED, no retry.
   - The agent never holds a GitHub token (G6), and the host pushes only `odin/issue-<n>`.
-- **Residual risk is owned by the operator.** The operator must keep CI secrets away from `odin/**` branches. Two ways to do it: environment protection rules that exclude those branches, or `branches-ignore: ['odin/**']` on the `push` trigger of every workflow that uses secrets. Operators should also not grant the App the Workflows permission. The README (setup section) and `.env.example` carry this warning.
+- **Residual risk is owned by the operator.** The operator must keep CI secrets away from `odin/**` branches, for both triggers: `branches-ignore: ['odin/**']` on the `push` trigger, and `if: ${{ !startsWith(github.head_ref, 'odin/') }}` on `pull_request` jobs that use secrets (`branches-ignore` on `pull_request` filters the *base* branch, so it does not help there); or keep the secrets in an environment with required reviewers. These guards hold only because the agent cannot change workflow files: operators must not grant the App the Workflows permission. SECURITY.md, `docs/operating.md` and `.env.example` carry this warning.
 - **Future scope.** A fork mode: push to an Odin-owned fork, then open the PR from it. Fork PRs get no secrets by default.
 
 ## Alternatives considered

@@ -35,7 +35,7 @@ from tests.conftest import (
     send_webhook,
 )
 
-APP_ID = 6026421
+APP_ID = 123456
 
 
 @contextmanager
@@ -397,8 +397,8 @@ async def test_odin_own_comment_with_marker_creates_no_task(
 async def test_odin_own_comment_via_app_creates_no_task(
     client: AsyncClient, session: AsyncSession, repo: Repository
 ) -> None:
-    payload = odin_comment(sender="super-coder-odin[bot]", association="OWNER")
-    payload["comment"]["performed_via_github_app"] = {"id": APP_ID, "slug": "super-coder-odin"}
+    payload = odin_comment(sender="odin-test-app[bot]", association="OWNER")
+    payload["comment"]["performed_via_github_app"] = {"id": APP_ID, "slug": "odin-test-app"}
     await send_webhook(client, "issue_comment", payload, "c1")
     assert await _count_tasks(session) == 0
 

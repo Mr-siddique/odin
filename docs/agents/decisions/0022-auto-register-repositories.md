@@ -4,7 +4,7 @@
 - Date: 2026-12-06
 
 ## Context
-Product decision 32 (memory.md). Until now a repository had to be registered with `POST /api/repositories` (API token) before Odin acted on it; webhooks from any other repository were ignored without a word. The owner found that step unnecessary: "if web hook arrives it should take on action or post relevent comment". The operator already chooses where Odin may work by installing the GitHub App on repositories. A webhook that passes signature verification and names an `installation.id` was sent by GitHub for a repository the App is installed on.
+Product decision 32 (memory.md). Until now a repository had to be registered with `POST /api/repositories` (API token) before Odin acted on it; webhooks from any other repository were ignored without a word. The owner found that step unnecessary: an incoming webhook should either act or post a relevant comment. The operator already chooses where Odin may work by installing the GitHub App on repositories. A webhook that passes signature verification and names an `installation.id` was sent by GitHub for a repository the App is installed on.
 
 ## Decision
 

@@ -442,11 +442,11 @@ async def test_human_edit_of_issue_created_by_odin_still_revalidates(
 ) -> None:
     # issue.performed_via_github_app says who *created* the issue, not who made this edit, so it must
     # not make a human's edit look like Odin's own.
-    settings.github_app_id = "6026421"
+    settings.github_app_id = "123456"
     await send_webhook(client, "issues", issue_payload("labeled"), "d1")
     await _validate(session, FakeGitHub(), ScriptedValidator(INSUFFICIENT), settings)
     edited = issue_payload("edited", label=None)
-    edited["issue"]["performed_via_github_app"] = {"id": 6026421}
+    edited["issue"]["performed_via_github_app"] = {"id": 123456}
     await send_webhook(client, "issues", edited, "e1")
     assert (await _task(session)).state is TaskState.VALIDATING_CONTEXT
 

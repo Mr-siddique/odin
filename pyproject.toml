@@ -3,7 +3,15 @@ name = "odin"
 version = "0.1.0"
 description = "Odin — autonomous GitHub issue-to-PR engineering system"
 readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{name = "Odin contributors"}]
 requires-python = ">=3.12"
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+]
 dependencies = [
     "alembic>=1.20.1",
     "anthropic>=2.16.0",
@@ -16,6 +24,9 @@ dependencies = [
     "structlog>=26.1.0",
     "uvicorn[standard]>=0.55.0",
 ]
+
+[project.urls]
+Repository = "https://github.com/Mr-siddique/odin"
 
 [project.scripts]
 odin = "odin:main"

@@ -4,7 +4,7 @@
 - Date: 2026-12-06
 
 ## Context
-A live run (task 22) went BLOCKED after every expensive step had succeeded: the developer pushed, Odin's checks passed, QA approved, and the senior reviewer (Claude Code on `claude-haiku-5-5`) finished normally (12 turns, exit 0, `success`). Its JSON report was refused: `findings.0.new_evidence: string_type` three times. The model wrote `"new_evidence": null` for an optional field. The task got `reviewer_report_invalid`, the "did not produce a valid report" comment, and no PR. The owner: "it should be raised there should be no schema or shitty issue like this". A formatting slip in an agent's report must never stop the pipeline by itself.
+A live run (task 22) went BLOCKED after every expensive step had succeeded: the developer pushed, Odin's checks passed, QA approved, and the senior reviewer (Claude Code on `claude-haiku-5-5`) finished normally (12 turns, exit 0, `success`). Its JSON report was refused: `findings.0.new_evidence: string_type` three times. The model wrote `"new_evidence": null` for an optional field. The task got `reviewer_report_invalid`, the "did not produce a valid report" comment, and no PR. The owner's position: a formatting slip must never stop the pipeline. A formatting slip in an agent's report must never stop the pipeline by itself.
 
 A re-trigger then made it worse: re-adding the label re-validated the issue (new `requirements_version`, so every approval was void), ran the developer's Claude Code again, then QA, then the reviewer, although nothing had changed.
 

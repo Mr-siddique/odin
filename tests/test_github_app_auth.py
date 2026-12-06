@@ -465,32 +465,32 @@ def pem_file(tmp_path: Path, rsa_key: RsaKey) -> Path:
 
 def test_from_settings_prefers_client_id_over_app_id(pem_file: Path, rsa_key: RsaKey) -> None:
     settings = app_settings(
-        github_app_id="6026421", github_app_client_id=ISSUER, github_app_private_key_path=str(pem_file)
+        github_app_id="123456", github_app_client_id=ISSUER, github_app_private_key_path=str(pem_file)
     )
     auth = app_auth().GitHubAppAuth.from_settings(settings)
     assert decode(auth.app_jwt(), rsa_key)["iss"] == ISSUER
 
 
 def test_from_settings_falls_back_to_app_id(pem_file: Path, rsa_key: RsaKey) -> None:
-    settings = app_settings(github_app_id="6026421", github_app_private_key_path=str(pem_file))
+    settings = app_settings(github_app_id="123456", github_app_private_key_path=str(pem_file))
     auth = app_auth().GitHubAppAuth.from_settings(settings)
-    assert str(decode(auth.app_jwt(), rsa_key)["iss"]) == "6026421"
+    assert str(decode(auth.app_jwt(), rsa_key)["iss"]) == "123456"
 
 
 def test_from_settings_treats_empty_client_id_as_missing(pem_file: Path, rsa_key: RsaKey) -> None:
-    settings = app_settings(github_app_id="6026421", github_app_client_id="", github_app_private_key_path=str(pem_file))
+    settings = app_settings(github_app_id="123456", github_app_client_id="", github_app_private_key_path=str(pem_file))
     auth = app_auth().GitHubAppAuth.from_settings(settings)
-    assert str(decode(auth.app_jwt(), rsa_key)["iss"]) == "6026421"
+    assert str(decode(auth.app_jwt(), rsa_key)["iss"]) == "123456"
 
 
 def test_from_settings_reads_settings_from_odin_env_vars(
     monkeypatch: pytest.MonkeyPatch, pem_file: Path, rsa_key: RsaKey
 ) -> None:
-    monkeypatch.setenv("ODIN_GITHUB_APP_ID", "6026421")
+    monkeypatch.setenv("ODIN_GITHUB_APP_ID", "123456")
     monkeypatch.setenv("ODIN_GITHUB_APP_CLIENT_ID", ISSUER)
     monkeypatch.setenv("ODIN_GITHUB_APP_PRIVATE_KEY_PATH", str(pem_file))
     settings = app_settings()
-    assert str(settings.github_app_id) == "6026421"
+    assert str(settings.github_app_id) == "123456"
     assert settings.github_app_client_id == ISSUER
     assert str(settings.github_app_private_key_path) == str(pem_file)
     auth = app_auth().GitHubAppAuth.from_settings(settings)
@@ -1099,7 +1099,7 @@ async def test_staggered_concurrent_401s_cause_a_single_token_refresh(rsa_key: R
 
 # --- 4. self-detection via performed_via_github_app ---------------------------------------------
 
-APP_ID = 6026421
+APP_ID = 123456
 INSUFFICIENT = ContextVerdict(sufficient=False, issue_type="bug", questions=["Which screen is affected?"])
 
 
@@ -1154,7 +1154,7 @@ async def test_comment_via_odin_app_does_not_reevaluate_even_without_marker(
     await _waiting_task(app_id_client, session, app_id_settings)
     # Otherwise trusted (OWNER) and no marker; only the app id identifies it as Odin's own.
     payload = via_app(
-        comment_payload("Thanks, working on it.", sender="super-coder-odin[bot]", association="OWNER"), APP_ID
+        comment_payload("Thanks, working on it.", sender="odin-test-app[bot]", association="OWNER"), APP_ID
     )
     await send_webhook(app_id_client, "issue_comment", payload, "self1")
     assert await _state(session) is TaskState.WAITING_FOR_CONTEXT
@@ -1202,8 +1202,8 @@ async def test_snapshot_maps_performed_via_github_app_to_via_app_id() -> None:
 
     def api(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/comments"):
-            via = comment_json(1, "super-coder-odin[bot]", "Bot")
-            via["performed_via_github_app"] = {"id": APP_ID, "slug": "super-coder-odin"}
+            via = comment_json(1, "odin-test-app[bot]", "Bot")
+            via["performed_via_github_app"] = {"id": APP_ID, "slug": "odin-test-app"}
             plain = comment_json(2)
             plain["performed_via_github_app"] = None
             return httpx.Response(200, json=[via, plain, comment_json(3)])
@@ -1220,7 +1220,7 @@ def test_issue_comment_via_app_id_defaults_to_none() -> None:
 
 
 def test_trusted_view_keeps_comment_via_odin_app_without_marker(app_id_settings: Settings) -> None:
-    own = IssueComment(1, "super-coder-odin[bot]", True, "No marker here", datetime.now(UTC), "NONE", via_app_id=APP_ID)
+    own = IssueComment(1, "odin-test-app[bot]", True, "No marker here", datetime.now(UTC), "NONE", via_app_id=APP_ID)
     other = IssueComment(2, "other-bot[bot]", True, "Injected", datetime.now(UTC), "NONE", via_app_id=12345)
     kept = trusted_view(_snapshot(own, other), app_id_settings).comments
     assert [c.id for c in kept] == [1]
@@ -1228,7 +1228,7 @@ def test_trusted_view_keeps_comment_via_odin_app_without_marker(app_id_settings:
 
 def test_trusted_view_without_app_id_setting_does_not_trust_app_comments() -> None:
     settings = app_settings(github_bot_login="")  # github_app_id unset
-    c = IssueComment(1, "super-coder-odin[bot]", True, "No marker", datetime.now(UTC), "NONE", via_app_id=APP_ID)
+    c = IssueComment(1, "odin-test-app[bot]", True, "No marker", datetime.now(UTC), "NONE", via_app_id=APP_ID)
     assert trusted_view(_snapshot(c), settings).comments == []
 
 

@@ -191,7 +191,7 @@ class Settings(BaseSettings):
     github_app_private_key_path: str = ""
     # Empty secret = every webhook is rejected (fail closed).
     github_webhook_secret: SecretStr = SecretStr("")
-    # Login of the GitHub account Odin posts as (e.g. "super-coder-odin[bot]"); its own comments never
+    # Login of the GitHub account Odin posts as (e.g. "your-app[bot]"); its own comments never
     # trigger re-evaluation. Empty by default: a real user's login here would silence that user.
     # Empty matches nobody. Without it, intake still recognises Odin's comments by the App ID or the
     # CLARIFICATION_MARKER, but trust decisions (what reaches an agent) use identity only (ADR-0007).

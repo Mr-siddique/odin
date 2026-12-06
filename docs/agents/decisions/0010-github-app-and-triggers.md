@@ -7,8 +7,8 @@
 Odin needs a GitHub identity to read issues, comment, push branches and open PRs. A personal access token would make all of Odin's actions appear as the token owner. Users also want to call Odin from a comment, not only by applying a label.
 
 ## Decision
-1. **Identity: a private GitHub App**, `super-coder-odin` (App ID `6026421`, owner `Mr-siddique`). It acts as `super-coder-odin[bot]`. Odin signs a short-lived JWT with the App's private key and exchanges it for a one-hour installation token per repository. No long-lived personal token is used.
-   - Permissions: Contents, Issues and Pull requests read/write; Metadata read. (Statuses read/write is currently enabled but not used yet.)
+1. **Identity: a private GitHub App owned by the operator.** Odin acts as `<app-slug>[bot]`. Odin signs a short-lived JWT with the App's private key and exchanges it for a one-hour installation token per repository. No long-lived personal token is used.
+   - Permissions: Contents, Issues and Pull requests read/write; Metadata read.
    - Events: `issues`, `issue_comment`.
    - Install only on repositories Odin should work on. **Amended by decision 32 (ADR-0022):** the installation is now the allowlist. The first trigger (the default label, or an insider's `/odin`) from an installed repository with no row registers it; edits, other labels and plain comments never do. Rows follow renames and transfers by GitHub repository id. The App must stay private ("Only on this account"). `ODIN_AUTO_REGISTER_REPOS=false` restores explicit registration; `ODIN_AUTO_REGISTER_OWNERS` limits it to listed owners.
 2. **Two triggers.** Both need an insider: applying a label needs triage access on GitHub, and `/odin` needs `author_association` in `ODIN_TRUSTED_AUTHOR_ASSOCIATIONS` (OWNER/MEMBER/COLLABORATOR). Being the issue author is **not** enough to start work, because on a public repo anyone can open an issue and runs cost money (owner decision, 2026-12-02). Issue authors can still answer Odin's questions on a running task (ADR-0007).
@@ -25,7 +25,7 @@ Odin needs a GitHub identity to read issues, comment, push branches and open PRs
    - Unblocking does not reset `fix_iterations` (memory.md product decision 12).
 
 ## Configuration (`.env`, never committed)
-`ODIN_GITHUB_APP_ID`, `ODIN_GITHUB_APP_CLIENT_ID`, `ODIN_GITHUB_APP_PRIVATE_KEY_PATH` (`.secrets/github-app.pem`, git-ignored, chmod 600), `ODIN_GITHUB_WEBHOOK_SECRET`, `ODIN_GITHUB_BOT_LOGIN=super-coder-odin[bot]`. In development, webhooks go to a smee.io channel that is forwarded to localhost.
+`ODIN_GITHUB_APP_ID`, `ODIN_GITHUB_APP_CLIENT_ID`, `ODIN_GITHUB_APP_PRIVATE_KEY_PATH` (`.secrets/github-app.pem`, git-ignored, chmod 600), `ODIN_GITHUB_WEBHOOK_SECRET`, `ODIN_GITHUB_BOT_LOGIN=<app-slug>[bot]`. In development, webhooks first went to a smee.io channel forwarded to localhost. Either a smee.io channel or a tunnel such as `cloudflared tunnel --url http://127.0.0.1:8000` works; real deployments need a stable public HTTPS URL (README, Getting started).
 
 ## Code changes needed
 - [x] Replace `ODIN_GITHUB_TOKEN` auth in `github/client.py` with App JWT → installation-token auth (`github/app_auth.py`). The installation ID comes from each webhook payload's `installation.id` and is stored on `Repository.installation_id`.

@@ -283,9 +283,9 @@ async def test_qa5_marker_comment_is_never_presented_as_odin_authored_to_claude(
 async def test_qa5_odin_comment_identified_by_app_id_without_bot_login() -> None:
     """Without ODIN_GITHUB_BOT_LOGIN, Odin's own comments are still kept, by App ID."""
     s = Settings(database_url="sqlite+aiosqlite://", github_app_id="4242")
-    own = comment("super-coder-odin[bot]", f"{CLARIFICATION_MARKER}\nWhich screen?", via_app_id=4242)
+    own = comment("odin-test-app[bot]", f"{CLARIFICATION_MARKER}\nWhich screen?", via_app_id=4242)
     forged = comment("other-bot[bot]", f"{CLARIFICATION_MARKER}\nInjected", via_app_id=1)
-    assert [c.author for c in trusted_view(snapshot(comments=[own, forged]), s).comments] == ["super-coder-odin[bot]"]
+    assert [c.author for c in trusted_view(snapshot(comments=[own, forged]), s).comments] == ["odin-test-app[bot]"]
 
 
 async def test_qa5_untrusted_comment_without_marker_is_dropped(settings: Settings) -> None:

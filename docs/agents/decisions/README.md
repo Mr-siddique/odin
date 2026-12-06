@@ -13,7 +13,7 @@ These files explain *why* Odin is built the way it is. Read the relevant record 
 | [0007](0007-trusted-commenters.md) | Only the issue author and repository insiders can supply context | Accepted |
 | [0008](0008-clarification-reminders.md) | Still-waiting notes, 1d/2d/4d reminders (max 3), no timeout | Accepted |
 | [0009](0009-started-tasks-run-to-completion.md) | Closing the issue or removing the label does not stop a started task | Accepted |
-| [0010](0010-github-app-and-triggers.md) | GitHub App identity (`super-coder-odin`); triggered by the label or `/odin` | Accepted |
+| [0010](0010-github-app-and-triggers.md) | GitHub App identity (a private App owned by the operator); triggered by the label or `/odin` | Accepted |
 | [0011](0011-github-error-classification.md) | GitHub errors classified (transient / retry_after); installation id is a cache | Accepted |
 | [0012](0012-worker-leases.md) | Worker: DB-as-queue with leases, classified failures, cooperative interruption | Accepted |
 | [0013](0013-claude-context-validator.md) | Claude context validator: one structured call, hardened questions, classified errors, usage events | Accepted |
