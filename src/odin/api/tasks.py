@@ -4,31 +4,120 @@ from datetime import datetime
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from odin.api.deps import require_api_token
+from odin.config import Settings, get_settings
 from odin.db.models import Approval, Clarification, Finding, Repository, Task, TaskEvent
 from odin.db.session import get_session
+from odin.domain.qa import validate_checks
+from odin.domain.repos import check_trigger_label, is_plain_full_name, is_valid_branch_name
 from odin.domain.states import ACTIVE_STATES, TaskState
 
 router = APIRouter(dependencies=[Depends(require_api_token)], tags=["dashboard"])
 Session = Annotated[AsyncSession, Depends(get_session)]
 
 
-class RepositoryIn(BaseModel):
+class _RepositorySettings(BaseModel):
+    """Per-repository settings shared by create and update, with the same validation."""
+
+    # Per-task budget in US dollars (ADR-0016); None = ODIN_TASK_BUDGET_USD.
+    budget_usd: float | None = Field(default=None, ge=0, le=10_000, allow_inf_nan=False)
+    # QA check commands, name -> command (decisions 25, 31). Operator override: empty (or null) = the
+    # repository's own ``.odin/checks.toml`` ``[checks]``, read from its default branch.
+    checks: dict[str, Any] | None = None
+
+    @field_validator("checks")
+    @classmethod
+    def _checks(cls, v: dict[str, Any] | None) -> dict[str, str]:
+        return validate_checks(v or {})
+
+
+class RepositoryIn(_RepositorySettings):
+    # Unknown fields are refused, not ignored (QA-10 F10): a removed override such as
+    # ``sandbox_image`` must not look accepted.
+    model_config = ConfigDict(extra="forbid")
     full_name: str
-    trigger_label: str = "agent"
+    # None = ODIN_DEFAULT_TRIGGER_LABEL (decision 32).
+    trigger_label: str | None = None
     default_branch: str = "main"
-    max_fix_iterations: int = 3
-    checks: dict[str, Any] = {}
+    # False = Odin ignores the repository; pre-registering it disabled also keeps decision 32's
+    # auto-registration away from it.
+    enabled: bool = True
+    # Fix rounds before the loop stops (decision 12); None = ODIN_DEFAULT_MAX_FIX_ITERATIONS.
+    max_fix_iterations: int | None = Field(default=None, ge=0, le=20)
+
+    @field_validator("trigger_label")
+    @classmethod
+    def _label(cls, v: str | None) -> str | None:
+        return None if v is None else check_trigger_label(v)
+
+    @field_validator("full_name")
+    @classmethod
+    def _full_name(cls, v: str) -> str:
+        if not is_plain_full_name(v):
+            raise ValueError("full_name must be a plain 'owner/repo'")
+        return v
+
+    @field_validator("default_branch")
+    @classmethod
+    def _default_branch(cls, v: str) -> str:
+        if not is_valid_branch_name(v):
+            raise ValueError("default_branch is not a valid branch name")
+        return v
 
 
-class RepositoryOut(RepositoryIn):
+class RepositoryPatch(_RepositorySettings):
+    """``PATCH /api/repositories/{id}``: only the fields sent change; ``null`` clears an override
+    (back to the repository's ``.odin/checks.toml`` / ``ODIN_TASK_BUDGET_USD``). A new trigger label applies to label
+    events from then on; tasks already started keep running (ADR-0009)."""
+
+    model_config = ConfigDict(extra="forbid")
+    trigger_label: str | None = None
+    max_fix_iterations: int | None = Field(default=None, ge=0, le=20)
+    # False switches the repository off (webhooks ignored; tasks already started finish, ADR-0009).
+    # Auto-registration never re-enables it (decision 32).
+    enabled: bool | None = None
+
+    @field_validator("max_fix_iterations")
+    @classmethod
+    def _max_fix(cls, v: int | None) -> int:
+        if v is None:
+            raise ValueError("max_fix_iterations can't be null")
+        return v
+
+    @field_validator("enabled")
+    @classmethod
+    def _enabled(cls, v: bool | None) -> bool:
+        if v is None:
+            raise ValueError("enabled can't be null")
+        return v
+
+    @field_validator("trigger_label")
+    @classmethod
+    def _label(cls, v: str | None) -> str:
+        if v is None:
+            raise ValueError("trigger label can't be null")
+        return check_trigger_label(v)
+
+
+class RepositoryOut(BaseModel):
+    """What is stored, as stored: no input validators (a row written before a rule existed, e.g. a
+    legacy ``trigger_label`` or image reference, must still be listable, not a 500)."""
+
     model_config = ConfigDict(from_attributes=True)
     id: int
+    full_name: str
+    trigger_label: str
+    default_branch: str
+    max_fix_iterations: int
+    checks: dict[str, Any] = {}
     enabled: bool
+    installation_id: int | None = None
+    budget_usd: float | None = None
 
 
 class TaskSummary(BaseModel):
@@ -65,9 +154,51 @@ class TaskDetail(TaskSummary):
 
 
 @router.post("/repositories", response_model=RepositoryOut, status_code=201)
-async def create_repository(body: RepositoryIn, session: Session) -> Repository:
-    repo = Repository(**body.model_dump())
+async def create_repository(
+    body: RepositoryIn, session: Session, settings: Annotated[Settings, Depends(get_settings)]
+) -> Repository:
+    data = body.model_dump()
+    data["checks"] = data["checks"] or {}
+    if data["max_fix_iterations"] is None:
+        data["max_fix_iterations"] = settings.default_max_fix_iterations
+    if data["trigger_label"] is None:
+        data["trigger_label"] = settings.default_trigger_label
+    # GitHub names are case-insensitive: "Acme/Shop" is the row "acme/shop" (ADR-0022).
+    existing = await _repository_named(session, body.full_name)
+    if existing is not None:
+        raise _already_registered(existing)
+    repo = Repository(**data)
     session.add(repo)
+    try:
+        await session.commit()
+    except IntegrityError:  # registered concurrently (a webhook or another POST)
+        await session.rollback()
+        existing = await _repository_named(session, body.full_name)
+        raise _already_registered(existing) from None
+    return repo
+
+
+async def _repository_named(session: AsyncSession, full_name: str) -> Repository | None:
+    stmt = select(Repository).where(func.lower(Repository.full_name) == full_name.lower()).limit(1)
+    return (await session.execute(stmt)).scalar_one_or_none()
+
+
+def _already_registered(existing: Repository | None) -> HTTPException:
+    if existing is None:
+        return HTTPException(status_code=409, detail="repository already registered")
+    return HTTPException(
+        status_code=409,
+        detail=f"repository already registered (id {existing.id}); use PATCH /api/repositories/{existing.id}",
+    )
+
+
+@router.patch("/repositories/{repo_id}", response_model=RepositoryOut)
+async def update_repository(repo_id: int, body: RepositoryPatch, session: Session) -> Repository:
+    repo = await session.get(Repository, repo_id)
+    if repo is None:
+        raise HTTPException(status_code=404, detail="repository not found")
+    for name, value in body.model_dump(exclude_unset=True).items():
+        setattr(repo, name, value)
     await session.commit()
     return repo
 

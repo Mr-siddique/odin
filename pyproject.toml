@@ -3,20 +3,34 @@ name = "odin"
 version = "0.1.0"
 description = "Odin — autonomous GitHub issue-to-PR engineering system"
 readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{name = "Odin contributors"}]
 requires-python = ">=3.12"
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+]
 dependencies = [
     "alembic>=1.20.1",
+    "anthropic>=2.16.0",
     "asyncpg>=0.32.0",
     "fastapi>=0.165.0",
     "httpx>=0.29.0",
     "pydantic-settings>=2.16.3",
+    "pyjwt[crypto]>=2.15.1",
     "sqlalchemy[asyncio]>=2.1.9",
     "structlog>=26.1.0",
     "uvicorn[standard]>=0.55.0",
 ]
 
+[project.urls]
+Repository = "https://github.com/Mr-siddique/odin"
+
 [project.scripts]
 odin = "odin:main"
+odin-worker = "odin.worker.cli:main"
 
 [build-system]
 requires = ["uv_build>=0.13.0,<0.14.0"]
@@ -35,6 +49,14 @@ dev = [
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+# Docker integration tests and tests that reach the public internet are opt-in:
+#   uv run pytest -q -m "docker or online"
+# (a later -m replaces this one; with -m "docker or online" they are skipped when Docker is absent).
+addopts = ["-m", "not docker and not online"]
+markers = [
+    "docker: needs a local Docker daemon (sandbox integration tests, ADR-0014)",
+    "online: reaches the public internet",
+]
 
 [tool.ruff]
 line-length = 120
@@ -47,6 +69,8 @@ ignore = ["S101", "S104"]
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["S105", "S106"]
 "src/odin/db/models.py" = ["RUF012"]  # SQLAlchemy declarative class attrs
+# A sandbox ``timeout`` must kill the process (in the container too), not just cancel the await.
+"src/odin/sandbox/**" = ["ASYNC109"]
 
 [tool.mypy]
 python_version = "3.12"

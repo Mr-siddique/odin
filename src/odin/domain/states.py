@@ -37,7 +37,9 @@ _FORWARD: dict[TaskState, frozenset[TaskState]] = {
     S.VALIDATING_CONTEXT: frozenset({S.WAITING_FOR_CONTEXT, S.READY_TO_START}),
     # A human reply resumes *evaluation*, never execution (spec §17.3).
     S.WAITING_FOR_CONTEXT: frozenset({S.VALIDATING_CONTEXT}),
-    S.READY_TO_START: frozenset({S.IMPLEMENTING}),
+    # Or, after a re-trigger, straight back to the QA or review step whose agent failed, on the same
+    # commit and requirements (decision 33, ADR-0023; ``domain.resume``).
+    S.READY_TO_START: frozenset({S.IMPLEMENTING, S.QA_IN_PROGRESS, S.REVIEW_IN_PROGRESS}),
     # Unexpected blocker during implementation -> ask for clarification (spec §5).
     S.IMPLEMENTING: frozenset({S.QA_IN_PROGRESS, S.WAITING_FOR_CONTEXT}),
     S.QA_IN_PROGRESS: frozenset({S.REVIEW_IN_PROGRESS, S.FIXING}),
@@ -60,7 +62,8 @@ def allowed_transitions(state: TaskState) -> frozenset[TaskState]:
     if state in TERMINAL_STATES:
         return frozenset()
     if state is S.BLOCKED:
-        return frozenset({S.CANCELLED})
+        # A human re-trigger (label or /odin) resumes the same task from re-validation.
+        return frozenset({S.VALIDATING_CONTEXT, S.CANCELLED})
     return _FORWARD.get(state, frozenset()) | _ESCAPES
 
 

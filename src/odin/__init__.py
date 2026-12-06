@@ -4,4 +4,7 @@
 def main() -> None:
     import uvicorn
 
-    uvicorn.run("odin.main:create_app", factory=True, host="0.0.0.0", port=8000)
+    from odin.config import get_settings
+
+    settings = get_settings()
+    uvicorn.run("odin.main:create_app", factory=True, host=settings.api_host, port=settings.api_port)

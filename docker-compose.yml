@@ -3,10 +3,14 @@ services:
     image: postgres:17
     environment:
       POSTGRES_USER: odin
-      POSTGRES_PASSWORD: odin
+      # Read from the environment (or the .env file next to this file). Postgres applies it only
+      # when the data volume is first initialised: changing it later does not change the password
+      # of an existing volume (see .env.example). The "odin" fallback keeps existing setups working.
+      POSTGRES_PASSWORD: ${ODIN_POSTGRES_PASSWORD:-odin}
       POSTGRES_DB: odin
     ports:
-      - "5432:5432"
+      # Loopback only: not reachable from the network (or from Docker containers via the host).
+      - "127.0.0.1:5432:5432"
     volumes:
       - odin-pg:/var/lib/postgresql/data
     healthcheck:

@@ -25,6 +25,23 @@ class ContextVerdict(BaseModel):
     questions: list[str] = Field(default_factory=list, description="Focused questions to post on GitHub")
     requirements: list[str] = Field(default_factory=list)
     acceptance_criteria: list[str] = Field(default_factory=list)
+    unsupported_reason: str = Field(
+        default="",
+        description=(
+            "Only when issue_type is 'unsupported': one short plain sentence saying why Odin cannot "
+            "work on the issue (e.g. 'it looks like a question rather than a code change'). Odin posts "
+            "it publicly after sanitising. Empty otherwise."
+        ),
+    )
+    previous_questions_still_open: bool = Field(
+        default=False,
+        description=(
+            "True when Odin's latest clarification questions (odin_authored comments that ask questions; "
+            "a 'can't work on this issue' notice asks nothing) are still "
+            "unanswered and there is nothing new to ask; Odin then posts a short 'still waiting' note "
+            "instead of re-asking. False when Odin has asked nothing yet or anything new must be asked."
+        ),
+    )
 
 
 class FindingOut(BaseModel):

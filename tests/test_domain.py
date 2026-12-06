@@ -43,7 +43,7 @@ def test_issue_edit_can_interrupt_every_execution_state() -> None:
 def test_terminal_states_are_final() -> None:
     for s in TERMINAL_STATES:
         assert allowed_transitions(s) == frozenset()
-    assert allowed_transitions(S.BLOCKED) == {S.CANCELLED}
+    assert allowed_transitions(S.BLOCKED) == {S.VALIDATING_CONTEXT, S.CANCELLED}
 
 
 def _qa(sha: str = SHA, ok: bool = True, req: int = 1) -> ApprovalRecord:
